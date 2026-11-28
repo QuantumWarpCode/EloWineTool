@@ -1,8 +1,10 @@
+import io
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -12,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from elowinetool import __version__  # noqa: E402
 from elowinetool.catalog import MISSING_BINARY, filter_runners, load_catalog, merge_catalog  # noqa: E402
 from elowinetool.cli import cmd_games  # noqa: E402
 from elowinetool.covers import (  # noqa: E402
@@ -64,6 +67,12 @@ from elowinetool.paths import Paths, _migrate_legacy  # noqa: E402
 from elowinetool.prefixes import create_prefix, prefix_paths  # noqa: E402
 from elowinetool.settings import Settings  # noqa: E402
 from elowinetool.store import Store  # noqa: E402
+from elowinetool.updater import (  # noqa: E402
+    UpdatePackage,
+    _extract_project,
+    fetch_remote_version,
+    install_update,
+)
 from elowinetool.utils import (  # noqa: E402
     EWTError,
     apk_package_id,
@@ -2102,6 +2111,82 @@ class TestReleasePackaging(unittest.TestCase):
         self.assertNotIn(str(Path.home()), text)
         self.assertNotIn("/mnt" + os.sep + "win-c", text)
         self.assertNotIn("github.com/<", text)
+
+
+class TestUpdater(unittest.TestCase):
+    @staticmethod
+    def _archive(version: str = "9.8.7") -> bytes:
+        files = {
+            "EloWineTool-main/pyproject.toml": (
+                '[project]\nname = "elowinetool"\nversion = "' + version + '"\n'
+            ),
+            "EloWineTool-main/src/elowinetool/__init__.py": (
+                '__version__ = "' + version + '"\n'
+            ),
+            "EloWineTool-main/share/applications/elowinetool.desktop": (
+                "[Desktop Entry]\nExec=ewt gui\nTryExec=ewt\n"
+            ),
+            "EloWineTool-main/share/icons/hicolor/scalable/apps/elowinetool.svg": "<svg/>",
+        }
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            for name, content in files.items():
+                payload = content.encode("utf-8")
+                info = tarfile.TarInfo(name)
+                info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+        return buffer.getvalue()
+
+    def test_fetch_remote_version_reads_github_pyproject(self):
+        with patch(
+            "elowinetool.updater._fetch",
+            return_value=b'[project]\nname = "elowinetool"\nversion = "9.8.7"\n',
+        ) as fetch:
+            self.assertEqual(fetch_remote_version(), "9.8.7")
+        self.assertIn("raw.githubusercontent.com", fetch.call_args.args[0])
+
+    def test_archive_rejects_path_traversal(self):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            payload = b"bad"
+            info = tarfile.TarInfo("../evil.txt")
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(EWTError):
+                _extract_project(buffer.getvalue(), Path(tmp) / "source")
+
+    def test_install_update_reinstalls_and_refreshes_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            paths.ensure()
+            package = UpdatePackage(version="9.8.7", archive=self._archive())
+            commands: list[list[str]] = []
+
+            def fake_run(command: list[str]) -> str:
+                commands.append(command)
+                if command[1:4] == ["environment", "--value", "PIPX_BIN_DIR"]:
+                    return str(root / "bin")
+                return ""
+
+            def fake_which(name: str) -> str | None:
+                return "/usr/bin/pipx" if name == "pipx" else None
+
+            logs: list[str] = []
+            with patch("elowinetool.updater.shutil.which", side_effect=fake_which), patch(
+                "elowinetool.updater._run_command", side_effect=fake_run
+            ):
+                result = install_update(package, paths, logs.append)
+
+            self.assertEqual(result.previous_version, __version__)
+            self.assertEqual(result.installed_version, "9.8.7")
+            self.assertTrue(any(command[:2] == ["/usr/bin/pipx", "install"] for command in commands))
+            entry = (root / "applications/elowinetool.desktop").read_text(encoding="utf-8")
+            self.assertIn(f"Exec={root}/bin/ewt gui", entry)
+            self.assertIn(f"TryExec={root}/bin/ewt", entry)
+            self.assertTrue((root / "icons/hicolor/scalable/apps/elowinetool.svg").is_file())
+            self.assertIn("Installing EloWineTool 9.8.7 with pipx", logs)
 
 
 if __name__ == "__main__":

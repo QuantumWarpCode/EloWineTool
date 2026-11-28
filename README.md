@@ -16,6 +16,7 @@ A universal Linux game launcher that collects the games you already own in one C
 - Optional wrappers: Gamemode, Gamescope, MangoHud, vkBasalt and UMU.
 - Steam Launch Options reader/writer for per-game Gamescope settings.
 - Local cover cache: Steam library art, Lutris/EA App art, Heroic images, Minecraft box art from TheGamesDB, and APK splash screens.
+- Self-update from GitHub in Settings; reinstalls the pipx package and refreshes the desktop entry.
 
 ## Requirements
 
@@ -116,6 +117,12 @@ make uninstall
 
 This removes the pipx install and the desktop menu entry. It does not touch your games, prefixes or settings.
 
+### Update an installed copy
+
+Open **Settings → Update from GitHub** in the GUI. EloWineTool reads the version published on the current `main` branch, downloads that source archive, reinstalls the pipx package and refreshes the desktop entry and icon. Your games, prefixes, fixes, settings and library state are not modified. Restart EloWineTool after the update completes.
+
+`pipx` must be available on `PATH`; the updater never asks for a sudo password.
+
 ## First run on a fresh machine
 
 ```sh
@@ -173,8 +180,8 @@ ewt --json games list
 - **Launchers** — inventory of launcher apps/storefront clients with metadata import.
 - **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters.
 - **Prefixes** — prefix records and Wine/Proton tools.
-- **Fixes** — generated recipes and application history.
-- **Settings** — all import actions, paths, wrapper preferences and **Sync Steam launch options**.
+- **Fixes** — curated fix recipes and application history.
+- **Settings** — all import actions, paths, wrapper preferences, **Sync Steam launch options** and **Update from GitHub**.
 
 Steam must be fully exited before syncing Launch Options; otherwise Steam can overwrite them when it closes.
 
@@ -484,6 +491,7 @@ src/elowinetool/
   models.py                        runner and catalog models
   settings.py                      persistent settings
   store.py                         local JSON state
+  updater.py                       GitHub update download/application
   paths.py                         XDG path resolution
   utils.py                         Steam VDF, APK and general helpers
 tests/                             unittest suite

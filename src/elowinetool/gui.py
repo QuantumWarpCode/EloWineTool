@@ -19,6 +19,7 @@ from .launchers import LAUNCHERS, detect_launchers, import_launchers, launch_lau
 from .minecraft import import_minecraft
 from .models import PREFIX_TYPES, Runner
 from .prefixes import create_prefix, delete_prefix
+from .updater import UpdatePackage, UpdateResult, download_update, install_update
 from .utils import (
     EWTError,
     describe_command,
@@ -1117,6 +1118,15 @@ class App:
             False, False, 0,
         )
         box.pack_start(steam_box, False, False, 0)
+
+        box.pack_start(Gtk.Label(label="Updates", xalign=0.0), False, False, 0)
+        updates = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.update_button = self.button("Update from GitHub", self.on_update_from_github)
+        self.update_status = Gtk.Label(label=f"Installed: {__version__}", xalign=0.0)
+        updates.pack_start(self.update_button, False, False, 0)
+        updates.pack_start(self.update_status, False, False, 0)
+        box.pack_start(updates, False, False, 0)
+
         self.notebook.append_page(box, Gtk.Label(label="Settings"))
 
     def refresh_settings(self) -> None:
@@ -1176,3 +1186,52 @@ class App:
                 self.log("All Steam Launch Options already match EloWineTool settings")
 
         self.async_task(task)
+
+    def on_update_from_github(self, _widget: Any = None) -> None:
+        self.update_button.set_sensitive(False)
+        self.log("Checking GitHub for the current version...")
+
+        def downloaded(package: UpdatePackage | None) -> None:
+            if package is None:
+                self.show_error("Could not check GitHub; see the log for details")
+                self.update_button.set_sensitive(True)
+                return
+            if package.version == __version__:
+                message = (
+                    f"GitHub reports {package.version}, the same version as installed.\n"
+                    "Reinstall from GitHub anyway?"
+                )
+            else:
+                message = (
+                    f"GitHub version {package.version} is available (installed {__version__}).\n"
+                    "Download and install it now?"
+                )
+            dialog = self.Gtk.MessageDialog(
+                transient_for=self.window, flags=0,
+                message_type=self.Gtk.MessageType.QUESTION,
+                buttons=self.Gtk.ButtonsType.YES_NO,
+                text=message,
+            )
+            response = dialog.run()
+            dialog.destroy()
+            if response != self.Gtk.ResponseType.YES:
+                self.log("Update cancelled")
+                self.update_button.set_sensitive(True)
+                return
+
+            self.log(f"Applying GitHub version {package.version}")
+
+            def installed(result: UpdateResult | None) -> None:
+                self.update_button.set_sensitive(True)
+                if result is None:
+                    self.show_error("Update failed; see the log for details")
+                    return
+                self.update_status.set_text(f"Installed: {result.installed_version}")
+                self.show_info(
+                    f"Installed EloWineTool {result.installed_version} from GitHub.\n"
+                    "Restart EloWineTool to use the updated code."
+                )
+
+            self.async_task(lambda: install_update(package, self.ctx.paths, self.log), installed)
+
+        self.async_task(download_update, downloaded)
