@@ -169,7 +169,7 @@ ewt --json games list
 `ewt gui` opens these tabs:
 
 - **Home** — cover grid; double-click a cover to launch.
-- **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch.
+- **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. The edit dialog has a **Gamescope** selector on the main form and **More per-game settings** for prefix, Steam handoff, launch command, wrapper overrides, environment variables, platform IDs, cover, source and notes.
 - **Launchers** — inventory of launcher apps/storefront clients with metadata import.
 - **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters.
 - **Prefixes** — prefix records and Wine/Proton tools.
@@ -177,6 +177,10 @@ ewt --json games list
 - **Settings** — all import actions, paths, wrapper preferences and **Sync Steam launch options**.
 
 Steam must be fully exited before syncing Launch Options; otherwise Steam can overwrite them when it closes.
+
+In the game edit dialog, wrapper selectors use **Use global setting**, **Always on** and **Never**. **Use global setting** removes that game's override; **Always on** forces Gamescope even on a handoff. Steam games still need EloWineTool's Gamescope prefix in Steam's own Launch Options, because Steam launches its own process.
+
+`ewt games edit` now accepts typed values: `launch_via_steam=false` is stored as a boolean, while `env` and `wrappers` require JSON objects and `launch_command` accepts a JSON string list or a shell command.
 
 ## Runner catalog
 
@@ -328,7 +332,7 @@ ewt games launch <id> --dry-run
 
 ### Wrappers
 
-Enable globally in Settings/config or per game with `wrappers`/`gamescope_args` JSON:
+Enable globally in Settings/config or per game in the game edit dialog. The same settings are available from the CLI with `wrappers`/`gamescope_args` JSON:
 
 ```sh
 ewt config set preferences.gamemode true

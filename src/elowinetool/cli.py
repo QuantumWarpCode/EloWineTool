@@ -23,6 +23,7 @@ from .fixes import (
     save_recipe,
     scan_fixes_dir,
 )
+from .game_fields import parse_game_edits
 from .games import (
     ensure_game_prefix,
     import_apks,
@@ -360,29 +361,7 @@ def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
         ctx.emit({"id": game_id}, f"Added game {game['name']} as {game_id}")
     elif action == "edit":
         game = _game_by_id(ctx, args.id)
-        changes: dict[str, Any] = {}
-        for pair in args.values:
-            if "=" not in pair:
-                raise EWTError(f"Expected key=value, got {pair!r}")
-            key, value = pair.split("=", 1)
-            if key in {"env", "wrappers"}:
-                try:
-                    parsed = json.loads(value)
-                except ValueError as exc:
-                    raise EWTError(f"Invalid JSON for {key}: {exc}") from exc
-                if not isinstance(parsed, dict):
-                    raise EWTError(f"{key} must be a JSON object")
-                changes[key] = parsed
-            elif key == "launch_command":
-                try:
-                    parsed = json.loads(value)
-                except ValueError:
-                    parsed = shlex.split(value)
-                if not isinstance(parsed, list) or not all(isinstance(part, str) for part in parsed):
-                    raise EWTError("launch_command must be a JSON list of strings or a shell command")
-                changes[key] = parsed
-            else:
-                changes[key] = value
+        changes = parse_game_edits(args.values)
         ctx.store.update_game(game["id"], changes)
         ctx.emit(ctx.store.get_game(game["id"]), f"Updated {game['name']}")
     elif action == "remove":

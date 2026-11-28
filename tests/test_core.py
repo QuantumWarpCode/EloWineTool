@@ -13,6 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from elowinetool.catalog import MISSING_BINARY, filter_runners, load_catalog, merge_catalog  # noqa: E402
+from elowinetool.cli import cmd_games  # noqa: E402
 from elowinetool.covers import (  # noqa: E402
     _apk_splash_cover,
     _minecraft_cover_url,
@@ -29,6 +30,12 @@ from elowinetool.fixes import (  # noqa: E402
     revert_fix,
     save_recipe,
     scan_fixes_dir,
+)
+from elowinetool.game_fields import (  # noqa: E402
+    build_game_changes,
+    game_config_values,
+    parse_env_text,
+    parse_game_edits,
 )
 from elowinetool.games import (  # noqa: E402
     find_native_executable,
@@ -151,6 +158,97 @@ class TestUtils(unittest.TestCase):
             config.write_text(original, encoding="utf-8")
             self.assertEqual(set_steam_launch_options("221640", "-windowed", [root]), [])
             self.assertEqual(config.read_text(encoding="utf-8"), original)
+
+
+class TestGameConfigFields(unittest.TestCase):
+    def test_cli_edit_normalizes_boolean_wrapper_and_command_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = Paths(Path(tmp) / "config", Path(tmp) / "data")
+            store = Store(paths)
+            store.add_game(make_game("Game", exe="/game.exe"))
+            ctx = SimpleNamespace(store=store, emit=lambda data, message: None)
+            args = SimpleNamespace(
+                action="edit",
+                id="game",
+                values=[
+                    "launch_via_steam=false",
+                    'wrappers={"gamescope":"false","gamemode":true}',
+                    'env={"DXVK_HUD":"1"}',
+                    "launch_command=lutris rungameid 12",
+                    "gamescope_args=-f -- %command%",
+                ],
+            )
+            cmd_games(args, ctx)
+            game = store.get_game("game")
+            self.assertIs(game["launch_via_steam"], False)
+            self.assertIs(game["wrappers"]["gamescope"], False)
+            self.assertIs(game["wrappers"]["gamemode"], True)
+            self.assertEqual(game["env"], {"DXVK_HUD": "1"})
+            self.assertEqual(game["launch_command"], ["lutris", "rungameid", "12"])
+            self.assertEqual(game["gamescope_args"], "-f -- %command%")
+
+    def test_cli_edit_rejects_bad_boolean_and_object_values(self):
+        with self.assertRaisesRegex(EWTError, "true or false"):
+            parse_game_edits(["launch_via_steam=maybe"])
+        with self.assertRaisesRegex(EWTError, "JSON object"):
+            parse_game_edits(["wrappers=[1]"])
+
+    def test_gui_values_round_trip_all_config_fields(self):
+        game = make_game(
+            "Game",
+            exe="/game.exe",
+            prefix_id="game-prefix",
+            launch_via_steam=True,
+            steam_appid="221640",
+            launch_command=["lutris", "rungameid", "7"],
+            wrappers={"gamemode": False, "gamescope": True, "mangohud": True},
+            gamescope_args="-f -- %command%",
+            env={"APP_WANTS_FLATSCREEN": "false"},
+            waydroid_package="com.example.game",
+            lepton_context="game-context",
+            umu_gameid="9",
+            cover="/cover.png",
+            source="lutris",
+            notes="Handoff entry",
+        )
+        values = game_config_values(game)
+        self.assertEqual(values["wrapper_gamescope"], "on")
+        self.assertEqual(values["env"], "APP_WANTS_FLATSCREEN=false")
+        values["launch_via_steam"] = False
+        values["wrapper_gamescope"] = "off"
+        values["env"] = "APP_WANTS_FLATSCREEN=false\nDXVK_HUD=1"
+        changes = build_game_changes(values, game)
+        self.assertIs(changes["launch_via_steam"], False)
+        self.assertEqual(changes["prefix_id"], "game-prefix")
+        self.assertEqual(changes["steam_appid"], "221640")
+        self.assertEqual(changes["launch_command"], ["lutris", "rungameid", "7"])
+        self.assertEqual(changes["wrappers"], {
+            "gamemode": False,
+            "gamescope": False,
+            "mangohud": True,
+        })
+        self.assertEqual(changes["gamescope_args"], "-f -- %command%")
+        self.assertEqual(changes["env"], {
+            "APP_WANTS_FLATSCREEN": "false",
+            "DXVK_HUD": "1",
+        })
+        self.assertEqual(changes["waydroid_package"], "com.example.game")
+        self.assertEqual(changes["lepton_context"], "game-context")
+        self.assertEqual(changes["umu_gameid"], "9")
+        self.assertEqual(changes["cover"], "/cover.png")
+        self.assertEqual(changes["source"], "lutris")
+        self.assertEqual(changes["notes"], "Handoff entry")
+
+    def test_gui_global_wrapper_setting_removes_only_that_override(self):
+        game = make_game("Game", exe="/game.exe", wrappers={"gamescope": True, "mangohud": False})
+        values = game_config_values(game)
+        values["wrapper_gamescope"] = "default"
+        changes = build_game_changes(values, game)
+        self.assertEqual(changes["wrappers"], {"mangohud": False})
+
+    def test_gui_environment_editor_rejects_invalid_lines(self):
+        with self.assertRaisesRegex(EWTError, "KEY=value"):
+            parse_env_text("DXVK_HUD")
 
 
 class TestPathsMigration(unittest.TestCase):
@@ -670,6 +768,28 @@ class TestLauncher(unittest.TestCase):
         tools = dict(self.tools, gamescope="/usr/bin/gamescope")
         argv, _, _ = build_game_command(game, self.wine, None, self.settings, tools)
         self.assertEqual(argv, ["/usr/bin/wine", str(self.exe)])
+
+    def test_gamescope_legacy_string_false_is_not_truthy(self):
+        self.settings.set("preferences.gamescope", True)
+        game = {
+            "name": "Game", "exe": str(self.exe), "args": "", "env": {},
+            "wrappers": {"gamescope": "false"},
+        }
+        tools = dict(self.tools, gamescope="/usr/bin/gamescope")
+        argv, _, _ = build_game_command(game, self.wine, None, self.settings, tools)
+        self.assertEqual(argv, ["/usr/bin/wine", str(self.exe)])
+
+    def test_gamescope_legacy_string_true_can_force_handoff(self):
+        self.settings.set("preferences.gamescope", True)
+        game = {
+            "name": "Euclidea",
+            "waydroid_package": "com.hil_hk.euclidea",
+            "env": {},
+            "wrappers": {"gamescope": "true"},
+        }
+        tools = dict(self.tools, gamescope="/usr/bin/gamescope")
+        argv, _, _ = build_game_command(game, self.waydroid, None, self.settings, tools)
+        self.assertEqual(argv[:5], ["/usr/bin/gamescope", "--display-index", "0", "-f", "--"])
 
     def test_gamescope_skips_waydroid_handoff_by_default(self):
         self.settings.set("preferences.gamescope", True)

@@ -12,6 +12,7 @@ from .catalog import filter_runners
 from .cli import Context, create_desktop_entry
 from .covers import COVER_SIZE, cover_path, ensure_covers
 from .fixes import apply_fix, load_recipes, open_recipe_in_editor, revert_fix, scan_fixes_dir
+from .game_fields import build_game_changes, game_config_values
 from .games import ensure_game_prefix, import_apks, import_roms, import_steam, make_game, scan_for_games
 from .launcher import build_game_command, expected_steam_launch_options, launch, run_prefix_tool
 from .launchers import LAUNCHERS, detect_launchers, import_launchers, launch_launcher
@@ -296,23 +297,34 @@ class App:
 
     def _game_dialog(self, game: dict[str, Any] | None = None) -> Any:
         Gtk = self.Gtk
+        config = game_config_values(game)
         dialog = Gtk.Dialog(title="Game", transient_for=self.window, modal=True)
         dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OK, Gtk.ResponseType.OK)
         grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
         dialog.get_content_area().add(grid)
         row = 0
 
-        def labeled(label: str, widget: Any) -> None:
-            nonlocal row
-            grid.attach(Gtk.Label(label=label, xalign=1.0), 0, row, 1, 1)
-            grid.attach(widget, 1, row, 1, 1)
-            row += 1
+        def labeled(target: Any, label: str, widget: Any, start: int) -> int:
+            target.attach(Gtk.Label(label=label, xalign=1.0), 0, start, 1, 1)
+            target.attach(widget, 1, start, 1, 1)
+            return start + 1
+
+        def configuration_row(label: str, widget: Any) -> None:
+            nonlocal config_row
+            config_row = labeled(config_grid, label, widget, config_row)
 
         name = Gtk.Entry(text=game["name"] if game else "")
-        labeled("Name", name)
+        row = labeled(grid, "Name", name, row)
         current_kind = "apk" if game and game.get("apk") else "rom" if game and game.get("rom") else "exe"
-        kind = self.choice_combo([("exe", "Windows executable"), ("rom", "RetroArch ROM"), ("apk", "Android APK (Waydroid/Lepton)")], current_kind)
-        labeled("Type", kind)
+        kind = self.choice_combo(
+            [
+                ("exe", "Windows executable"),
+                ("rom", "RetroArch ROM"),
+                ("apk", "Android APK (Waydroid/Lepton)"),
+            ],
+            current_kind,
+        )
+        row = labeled(grid, "Type", kind, row)
 
         path_button = Gtk.FileChooserButton(title="Select file", action=Gtk.FileChooserAction.OPEN)
         file_filter = Gtk.FileFilter()
@@ -322,22 +334,90 @@ class App:
             current = game.get("exe") or game.get("rom") or game.get("apk")
             if current:
                 path_button.set_filename(current)
-        labeled("File", path_button)
+        row = labeled(grid, "File", path_button, row)
         runner = self.choice_combo(self.runner_options(), game.get("runner_id") if game else None)
-        labeled("Runner", runner)
+        row = labeled(grid, "Runner", runner, row)
         args = Gtk.Entry(text=game.get("args", "") if game else "")
-        labeled("Arguments", args)
+        row = labeled(grid, "Arguments", args, row)
         workdir = Gtk.FileChooserButton(title="Working directory", action=Gtk.FileChooserAction.SELECT_FOLDER)
         if game and game.get("workdir"):
             workdir.set_filename(game["workdir"])
-        labeled("Working dir", workdir)
+        row = labeled(grid, "Working dir", workdir, row)
         core = self.choice_combo(
-            [("", "(auto)")] + [(c["id"], f"{c['name']} - {c['system']}") for r in self.ctx.runners if r.type == "retroarch" for c in r.cores],
+            [("", "(auto)")] + [
+                (c["id"], f"{c['name']} - {c['system']}")
+                for r in self.ctx.runners if r.type == "retroarch" for c in r.cores
+            ],
             game.get("core_id") if game else None,
         )
-        labeled("RetroArch core", core)
+        row = labeled(grid, "RetroArch core", core, row)
+
+        wrapper_options = [
+            ("default", "Use global setting"),
+            ("on", "Always on"),
+            ("off", "Never"),
+        ]
+        gamescope = self.choice_combo(wrapper_options, config["wrapper_gamescope"])
+        row = labeled(grid, "Gamescope", gamescope, row)
+
+        advanced = Gtk.Expander(label="More per-game settings")
+        config_grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_min_content_width(520)
+        scrolled.set_min_content_height(260)
+        scrolled.add(config_grid)
+        advanced.add(scrolled)
+        dialog.get_content_area().pack_start(advanced, True, True, 0)
+        config_row = 0
+
+        prefix_options = [("", "(none)")] + [
+            (item["id"], item["name"]) for item in self.ctx.store.prefixes().values()
+        ]
+        if config["prefix_id"] and not any(
+            value == config["prefix_id"] for value, _ in prefix_options
+        ):
+            prefix_options.append((config["prefix_id"], f"{config['prefix_id']} (missing)"))
+        prefix = self.choice_combo(prefix_options, config["prefix_id"])
+        configuration_row("Prefix", prefix)
+
+        steam_appid = Gtk.Entry(text=config["steam_appid"])
+        configuration_row("Steam app ID", steam_appid)
+        via_steam = Gtk.CheckButton(label="Launch through the Steam client")
+        via_steam.set_active(config["launch_via_steam"])
+        configuration_row("Steam handoff", via_steam)
+        launch_command = Gtk.Entry(text=config["launch_command"])
+        configuration_row("Launch command", launch_command)
+
+        gamemode = self.choice_combo(wrapper_options, config["wrapper_gamemode"])
+        configuration_row("GameMode", gamemode)
+        mangohud = self.choice_combo(wrapper_options, config["wrapper_mangohud"])
+        configuration_row("MangoHud", mangohud)
+        gamescope_args = Gtk.Entry(text=config["gamescope_args"])
+        configuration_row("Gamescope args", gamescope_args)
+
+        waydroid_package = Gtk.Entry(text=config["waydroid_package"])
+        configuration_row("Waydroid package", waydroid_package)
+        lepton_context = Gtk.Entry(text=config["lepton_context"])
+        configuration_row("Lepton context", lepton_context)
+        umu_gameid = Gtk.Entry(text=config["umu_gameid"])
+        configuration_row("UMU game ID", umu_gameid)
+
+        env_view = Gtk.TextView()
+        env_view.set_size_request(-1, 90)
+        env_view.get_buffer().set_text(config["env"])
+        configuration_row("Environment\n(KEY=value per line)", env_view)
+        cover = Gtk.Entry(text=config["cover"])
+        configuration_row("Cover image", cover)
+        source = Gtk.Entry(text=config["source"])
+        configuration_row("Source", source)
+        notes = Gtk.Entry(text=config["notes"])
+        configuration_row("Notes", notes)
+
         dialog.show_all()
         result = dialog.run()
+        env_buffer = env_view.get_buffer()
+        env_text = env_buffer.get_text(env_buffer.get_start_iter(), env_buffer.get_end_iter(), True)
         values = {
             "name": name.get_text().strip(),
             "path": path_button.get_filename(),
@@ -346,21 +426,47 @@ class App:
             "workdir": workdir.get_filename() or "",
             "core_id": core.get_active_id() or None,
             "kind": kind.get_active_id() or "exe",
+            "prefix_id": prefix.get_active_id() or None,
+            "steam_appid": steam_appid.get_text(),
+            "launch_via_steam": via_steam.get_active(),
+            "launch_command": launch_command.get_text(),
+            "wrapper_gamemode": gamemode.get_active_id() or "default",
+            "wrapper_gamescope": gamescope.get_active_id() or "default",
+            "wrapper_mangohud": mangohud.get_active_id() or "default",
+            "gamescope_args": gamescope_args.get_text(),
+            "waydroid_package": waydroid_package.get_text(),
+            "lepton_context": lepton_context.get_text(),
+            "umu_gameid": umu_gameid.get_text(),
+            "env": env_text,
+            "cover": cover.get_text(),
+            "source": source.get_text(),
+            "notes": notes.get_text(),
         }
         dialog.destroy()
         return result, values
 
     def _save_game(self, values: dict[str, Any], game: dict[str, Any] | None = None) -> None:
-        if not values["name"] or not values["path"]:
+        if not values["name"]:
+            raise EWTError("Name is required")
+        changes = build_game_changes(values, game)
+        if changes["launch_via_steam"] and not changes["steam_appid"]:
+            raise EWTError("A Steam app ID is required to launch through Steam")
+
+        if values["path"]:
+            kind = values.get("kind", "exe")
+            if Path(values["path"]).suffix.lower() == ".apk":
+                kind = "apk"
+            field = {"exe": "exe", "rom": "rom", "apk": "apk"}[kind]
+            changes.update({key: None for key in ("exe", "rom", "apk") if key != field})
+            changes[field] = values["path"]
+        elif game:
+            # Handoff entries can be targetless; keep any existing metadata intact.
+            changes.update({key: game.get(key) for key in ("exe", "rom", "apk")})
+        elif not changes["launch_command"] and not changes["steam_appid"]:
             raise EWTError("Name and file are required")
-        kind = values.get("kind", "exe")
-        if Path(values["path"]).suffix.lower() == ".apk":
-            kind = "apk"
-        field = {"exe": "exe", "rom": "rom", "apk": "apk"}[kind]
-        changes = {key: None for key in ("exe", "rom", "apk") if key != field}
+
         changes.update({
             "name": values["name"],
-            field: values["path"],
             "runner_id": values["runner_id"],
             "args": values["args"],
             "workdir": values["workdir"],

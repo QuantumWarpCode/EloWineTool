@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .game_fields import wrapper_override
 from .models import EMULATOR_TYPES, PREFIX_TYPES, PROTON_TYPES, STEAM_TOOL_TYPES, WINE_TYPES, Runner
 from .paths import Paths
 from .settings import Settings
@@ -160,8 +161,8 @@ def expected_steam_launch_options(
     preserved so syncing does not discard user data.
     """
     prefs = settings.get("preferences", {})
-    game_wrappers = game.get("wrappers", {}) or {}
-    enabled = bool(game_wrappers.get("gamescope", prefs.get("gamescope", False)))
+    override = wrapper_override(game, "gamescope")
+    enabled = bool(prefs.get("gamescope", False)) if override is None else override
     tail = _steam_launch_options_tail(current)
 
     if not enabled:
@@ -186,10 +187,10 @@ def _wrappers(
 ) -> list[list[str]]:
     prefs = settings.get("preferences", {})
     wrappers: list[list[str]] = []
-    game_wrappers = game.get("wrappers", {}) or {}
 
     def enabled(name: str) -> bool:
-        return bool(game_wrappers.get(name, prefs.get(name, False)))
+        override = wrapper_override(game, name)
+        return bool(prefs.get(name, False)) if override is None else override
 
     if enabled("gamemode") and tools.get("gamemoderun"):
         wrappers.append([tools["gamemoderun"]])
@@ -201,7 +202,7 @@ def _wrappers(
             or bool(game.get("launch_command"))
             or bool(game.get("launch_via_steam"))
         )
-        if not handoff or game_wrappers.get("gamescope") is True:
+        if not handoff or wrapper_override(game, "gamescope") is True:
             raw = game.get("gamescope_args")
             if raw is None:
                 raw = prefs.get("gamescope_args", "")
