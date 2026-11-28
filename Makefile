@@ -4,12 +4,13 @@ XDG_DATA_HOME ?= $(PREFIX)/share
 APPLICATIONS_DIR ?= $(XDG_DATA_HOME)/applications
 ICONS_DIR ?= $(XDG_DATA_HOME)/icons/hicolor/scalable/apps
 BIN_DIR ?= $(PREFIX)/bin
+PIPX_BIN_DIR ?= $(shell pipx environment --value PIPX_BIN_DIR 2>/dev/null || printf '%s' "$(BIN_DIR)")
 
 .PHONY: install uninstall desktop icons test doctor gui clean
 
 install: desktop icons
 	pipx install --system-site-packages --force $(CURDIR)
-	$(BIN_DIR)/ewt doctor
+	$(PIPX_BIN_DIR)/ewt doctor
 
 uninstall:
 	pipx uninstall elowinetool || true
@@ -20,7 +21,8 @@ uninstall:
 
 desktop:
 	mkdir -p $(APPLICATIONS_DIR)
-	install -m 0644 share/applications/elowinetool.desktop $(APPLICATIONS_DIR)/
+	$(PYTHON) -c 'from pathlib import Path; import sys; text = Path("share/applications/elowinetool.desktop").read_text(); text = text.replace("Exec=ewt gui", "Exec=" + sys.argv[1] + "/ewt gui").replace("TryExec=ewt", "TryExec=" + sys.argv[1] + "/ewt"); Path(sys.argv[2]).write_text(text)' "$(PIPX_BIN_DIR)" "$(APPLICATIONS_DIR)/elowinetool.desktop"
+	chmod 0644 $(APPLICATIONS_DIR)/elowinetool.desktop
 	-update-desktop-database $(APPLICATIONS_DIR)
 
 icons:

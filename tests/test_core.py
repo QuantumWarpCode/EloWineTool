@@ -1,5 +1,7 @@
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,9 +22,17 @@ from elowinetool.covers import (  # noqa: E402
     ensure_covers,
 )
 from elowinetool.discovery import CORE_NAMES, Discovery  # noqa: E402
-from elowinetool.fixes import apply_fix, generate_recipe, revert_fix  # noqa: E402
+from elowinetool.fixes import (  # noqa: E402
+    apply_fix,
+    generate_recipe,
+    get_recipe,
+    revert_fix,
+    save_recipe,
+    scan_fixes_dir,
+)
 from elowinetool.games import (  # noqa: E402
     find_native_executable,
+    import_apks,
     import_roms,
     import_steam,
     make_game,
@@ -42,7 +52,7 @@ from elowinetool.launcher import (  # noqa: E402
 from elowinetool.launchers import _lutris_records, clear_launcher_caches, detect_launchers, import_launchers  # noqa: E402
 from elowinetool.minecraft import detect_minecraft, import_minecraft  # noqa: E402
 from elowinetool.models import EMULATOR_TYPES, PREFIX_TYPES, STEAM_TOOL_TYPES, WINE_TYPES, FixRecipe, Runner  # noqa: E402
-from elowinetool.paths import Paths  # noqa: E402
+from elowinetool.paths import Paths, _migrate_legacy  # noqa: E402
 from elowinetool.prefixes import create_prefix, prefix_paths  # noqa: E402
 from elowinetool.settings import Settings  # noqa: E402
 from elowinetool.store import Store  # noqa: E402
@@ -166,6 +176,29 @@ class TestPathsMigration(unittest.TestCase):
             self.assertTrue((paths.data / "state.json").is_file())
             self.assertFalse(old_config.exists())
             self.assertFalse(old_data.exists())
+
+    def test_legacy_migration_keeps_symlinks_and_conflicting_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_root = root / "config"
+            legacy = config_root / "elowiinetool"
+            target = config_root / "elowinetool"
+            external = root / "prefixes"
+            external.mkdir(parents=True)
+            (external / "marker").write_text("keep", encoding="utf-8")
+            legacy.mkdir(parents=True)
+            (legacy / "prefixes").symlink_to(external, target_is_directory=True)
+            (legacy / "settings.json").write_text('{"enabled": false}', encoding="utf-8")
+            target.mkdir()
+            (target / "settings.json").write_text('{"enabled": true}', encoding="utf-8")
+
+            _migrate_legacy(config_root)
+
+            self.assertTrue((target / "prefixes").is_symlink())
+            self.assertEqual((target / "prefixes" / "marker").read_text(encoding="utf-8"), "keep")
+            self.assertEqual((target / "settings.json").read_text(encoding="utf-8"), '{"enabled": true}')
+            self.assertTrue(legacy.is_dir())
+            self.assertEqual((legacy / "settings.json").read_text(encoding="utf-8"), '{"enabled": false}')
 
 
 class TestCovers(unittest.TestCase):
@@ -382,6 +415,30 @@ class TestFixGeneration(unittest.TestCase):
             self.assertEqual(types, {"batch", "reg"})
             self.assertFalse(recipe.enabled)
 
+    def test_force_rescan_clears_review_when_actions_become_risky(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            fixes = root / "fixes"
+            folder = fixes / "Sound"
+            folder.mkdir(parents=True)
+            (folder / "dsound.dll").write_bytes(b"dll")
+
+            self.assertEqual(scan_fixes_dir(fixes, paths), (1, 0))
+            reviewed = get_recipe(paths, "sound")
+            reviewed.enabled = True
+            reviewed.reviewed = True
+            save_recipe(paths, reviewed)
+
+            (folder / "setup.exe").write_bytes(b"exe")
+            scan_fixes_dir(fixes, paths, force=True)
+
+            refreshed = get_recipe(paths, "sound")
+            self.assertFalse(refreshed.enabled)
+            self.assertFalse(refreshed.reviewed)
+            self.assertEqual({action["type"] for action in refreshed.actions}, {"copy", "install"})
+            self.assertIn("risky actions", refreshed.notes)
+
 
 class TestFixSafety(unittest.TestCase):
     def setUp(self):
@@ -403,9 +460,9 @@ class TestFixSafety(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _recipe(self, destination: str) -> FixRecipe:
+    def _recipe(self, destination: str, target: str = "prefix") -> FixRecipe:
         return FixRecipe(
-            id="safe-copy", name="Safe copy", source=str(self.fix_source),
+            id="safe-copy", name="Safe copy", source=str(self.fix_source), target=target,
             actions=[{"type": "copy", "source": "dsound.dll", "destination": destination}],
         )
 
@@ -435,6 +492,16 @@ class TestFixSafety(unittest.TestCase):
         self.assertEqual(len(applications), 1)
         self.assertTrue(applications[0]["incomplete"])
         self.assertNotIn("complete", applications[0])
+
+    def test_copy_fix_rejects_destination_outside_target(self):
+        outside = self.root / "outside/dsound.dll"
+        game = {"id": "game", "name": "Game", "exe": str(self.root / "game/game.exe")}
+        with self.assertRaisesRegex(EWTError, "Unsafe fix destination"):
+            apply_fix(
+                self._recipe(str(outside), target="game"), game, None, self.runner,
+                self.settings, self.paths, self.store, {}, log=lambda _: None,
+            )
+        self.assertFalse(outside.exists())
 
 
 class TestLauncher(unittest.TestCase):
@@ -1793,6 +1860,24 @@ class TestRobustness(unittest.TestCase):
             self.assertEqual(store.prefixes(), {})
             self.assertFalse((root / "prefix").exists())
 
+    def test_explicit_missing_import_directories_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            store = Store(paths)
+            settings = Settings(paths)
+            missing = root / "does-not-exist"
+            waydroid = Runner(
+                id="waydroid", name="Waydroid", type="waydroid",
+                binary=Path("/usr/bin/waydroid"),
+            )
+
+            with self.assertRaisesRegex(EWTError, "Directory not found"):
+                import_roms(store, settings, [], [missing], strict=True)
+            with self.assertRaisesRegex(EWTError, "Directory not found"):
+                import_apks(store, settings, [waydroid], [missing], strict=True)
+            self.assertEqual(store.games(), {})
+
     def test_lutris_cache_invalidates_on_config_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
@@ -1840,6 +1925,30 @@ class TestReleasePackaging(unittest.TestCase):
         self.assertIn("pipx install --system-site-packages --force", text)
         self.assertNotIn("--editable", text)
         self.assertIn("XDG_DATA_HOME", text)
+
+    def test_installed_desktop_entry_uses_absolute_command(self):
+        if not shutil.which("make"):
+            self.skipTest("make is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            data_dir = root / "share"
+            subprocess.run(
+                [
+                    "make", "desktop",
+                    f"PIPX_BIN_DIR={bin_dir}",
+                    f"XDG_DATA_HOME={data_dir}",
+                    f"PYTHON={sys.executable}",
+                ],
+                cwd=self.ROOT,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            entry = (data_dir / "applications/elowinetool.desktop").read_text(encoding="utf-8")
+            self.assertIn(f"Exec={bin_dir}/ewt gui", entry)
+            self.assertIn(f"TryExec={bin_dir}/ewt", entry)
+            self.assertNotIn("Exec=ewt gui", entry)
 
     def test_docs_have_no_private_paths_or_placeholder_remote(self):
         text = (self.ROOT / "README.md").read_text(encoding="utf-8")

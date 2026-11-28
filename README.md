@@ -86,6 +86,8 @@ make install
 2. Runs `pipx install --system-site-packages --force .` (a normal, non-editable install).
 3. Runs `ewt doctor`.
 
+The installed desktop entry uses the absolute path from `pipx environment`, so the application menu entry works even before `pipx ensurepath` is picked up by a new login session.
+
 Afterwards these commands are available:
 
 ```sh

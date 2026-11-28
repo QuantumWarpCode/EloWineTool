@@ -102,11 +102,6 @@ def prefix_paths(prefix: dict[str, Any]) -> dict[str, Path]:
     }
 
 
-def describe_prefix(prefix: dict[str, Any]) -> str:
-    paths = prefix_paths(prefix)
-    return "\n".join(f"  {key:<10} {value}" for key, value in paths.items())
-
-
 def _choose_runner(runners: list[Runner], runner_id: str | None, settings: Settings) -> Runner:
     wanted = runner_id or settings.get("default_runner_id")
     if wanted:

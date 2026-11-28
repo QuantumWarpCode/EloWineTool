@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import shutil
@@ -71,6 +72,27 @@ def open_recipe_in_editor(paths: Paths, fix_id: str) -> None:
 
 
 # -- generation ---------------------------------------------------------
+def _is_risky(actions: list[dict[str, Any]], tags: list[str]) -> bool:
+    return (
+        any(action.get("type") in {"install", "batch"} for action in actions)
+        or "driver" in tags
+    )
+
+
+def _recipe_is_risky(recipe: FixRecipe) -> bool:
+    return _is_risky(recipe.actions, recipe.tags)
+
+
+def _recipe_signature(recipe: FixRecipe) -> str:
+    """Fingerprint the parts of a recipe that affect what applying it does."""
+    return json.dumps({
+        "source": recipe.source,
+        "target": recipe.target,
+        "actions": recipe.actions,
+        "tags": recipe.tags,
+    }, sort_keys=True)
+
+
 def scan_fixes_dir(fixes_dir: str | Path, paths: Paths, force: bool = False) -> tuple[int, int]:
     """Generate recipes for every top-level folder in the fixes directory."""
     root = expand(fixes_dir)
@@ -86,10 +108,17 @@ def scan_fixes_dir(fixes_dir: str | Path, paths: Paths, force: bool = False) -> 
         recipe = generate_recipe(folder)
         if existing:
             old = get_recipe(paths, fix_id)
-            recipe.reviewed = old.reviewed
-            recipe.enabled = old.enabled
+            unchanged = _recipe_signature(old) == _recipe_signature(recipe)
+            # Only carry user review state across when the applicable actions
+            # did not change. A newly added installer/batch action must be
+            # reviewed again before it can run.
+            recipe.reviewed = old.reviewed and unchanged
+            recipe.enabled = old.enabled if unchanged else recipe.enabled
             recipe.notes = old.notes
             recipe.origin = old.origin
+            if not unchanged and _recipe_is_risky(recipe):
+                warning = "Recipe changed and now contains risky actions; review before enabling."
+                recipe.notes = "\n".join(filter(None, (recipe.notes, warning)))
         save_recipe(paths, recipe)
         if existing:
             updated += 1
@@ -208,10 +237,7 @@ def generate_recipe(folder: Path) -> FixRecipe:
     description = _description(folder, notes)
 
     # Installers and batch files are disabled until the user reviews them.
-    risky = (
-        any(a["type"] in {"install", "batch"} for a in actions)
-        or "driver" in tags
-    )
+    risky = _is_risky(actions, tags)
     return FixRecipe(
         id=fix_id,
         name=folder.name,
@@ -314,6 +340,25 @@ def resolve_placeholders(value: str, fix: FixRecipe, game: dict[str, Any] | None
     return result
 
 
+def _allowed_destination_roots(
+    fix: FixRecipe,
+    game: dict[str, Any] | None,
+    prefix: dict[str, Any] | None,
+) -> list[Path]:
+    """Directories a fix is allowed to write to for its declared target."""
+    candidates: list[Path] = []
+    if fix.target == "game":
+        if game and game.get("exe"):
+            candidates.append(expand(game.get("workdir") or Path(game["exe"]).parent))
+        elif game and game.get("rom"):
+            candidates.append(expand(game["rom"]).parent)
+        elif game and game.get("apk"):
+            candidates.append(expand(game["apk"]).parent)
+    elif fix.target == "prefix" and prefix:
+        candidates.append(expand(prefix["path"]))
+    return [candidate.resolve() for candidate in candidates]
+
+
 def apply_fix(
     fix: FixRecipe,
     game: dict[str, Any] | None,
@@ -371,12 +416,17 @@ def apply_fix(
                 if not source.is_file():
                     raise EWTError(f"Fix source missing: {source}")
                 destination = Path(resolve_placeholders(action["destination"], fix, game, prefix)).resolve()
+                allowed_roots = _allowed_destination_roots(fix, game, prefix)
+                if not allowed_roots or not any(
+                    destination != root and destination.is_relative_to(root) for root in allowed_roots
+                ):
+                    raise EWTError(f"Unsafe fix destination outside {fix.target}: {destination}")
                 if dry_run:
                     emit(f"copy {source} -> {destination}")
                     continue
                 backup_path = (backup_dir / destination.relative_to(destination.anchor)).resolve()
                 if not backup_path.is_relative_to(backup_dir.resolve()):
-                    raise EWTError(f"Unsafe fix destination: {destination}")
+                    raise EWTError(f"Unsafe fix backup path: {backup_path}")
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 if destination.exists():
                     backup_path.parent.mkdir(parents=True, exist_ok=True)

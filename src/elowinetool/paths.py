@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import filecmp
 import os
 import shutil
 from dataclasses import dataclass
@@ -12,15 +13,51 @@ APP_DIR = "elowinetool"
 LEGACY_APP_DIR = "elowiinetool"
 
 
-def _merge_tree(source: Path, target: Path) -> None:
-    """Copy files from an old app directory without overwriting newer files."""
-    for item in sorted(source.rglob("*")):
-        destination = target / item.relative_to(source)
-        if item.is_dir():
-            destination.mkdir(parents=True, exist_ok=True)
-        elif item.is_file() and not destination.exists():
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, destination)
+def _merge_tree(source: Path, target: Path) -> bool:
+    """Merge legacy files into target without discarding differing data.
+
+    Returns True only when every legacy item is represented in the target. The
+    caller must leave the legacy tree in place when this is False.
+    """
+    complete = True
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        items = sorted(source.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return False
+
+    for item in items:
+        destination = target / item.name
+        try:
+            if item.is_symlink():
+                link = os.readlink(item)
+                if destination.is_symlink():
+                    if os.readlink(destination) != link:
+                        complete = False
+                elif destination.exists():
+                    complete = False
+                else:
+                    os.symlink(link, destination)
+                continue
+            if item.is_dir():
+                if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+                    complete = False
+                else:
+                    complete = _merge_tree(item, destination) and complete
+                continue
+            if item.is_file():
+                if destination.is_symlink():
+                    complete = False
+                elif destination.exists():
+                    if not filecmp.cmp(item, destination, shallow=False):
+                        complete = False
+                else:
+                    shutil.copy2(item, destination)
+                continue
+            complete = False
+        except OSError:
+            complete = False
+    return complete
 
 
 def _migrate_legacy(root: Path) -> None:
@@ -29,15 +66,19 @@ def _migrate_legacy(root: Path) -> None:
     target = root / APP_DIR
     if not legacy.is_dir():
         return
-    if not target.exists():
+    if not (target.exists() or target.is_symlink()):
         try:
             legacy.rename(target)
         except OSError:
-            shutil.copytree(legacy, target)
-            shutil.rmtree(legacy, ignore_errors=True)
+            try:
+                shutil.copytree(legacy, target, symlinks=True)
+            except OSError:
+                pass
         return
-    _merge_tree(legacy, target)
-    shutil.rmtree(legacy, ignore_errors=True)
+    if not target.is_dir() or target.is_symlink():
+        return
+    if _merge_tree(legacy, target):
+        shutil.rmtree(legacy, ignore_errors=True)
 
 
 @dataclass(frozen=True)

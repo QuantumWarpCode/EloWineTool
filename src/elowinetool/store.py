@@ -148,10 +148,6 @@ class Store:
         self._maybe_save()
         return record
 
-    def insert_application(self, index: int, record: dict[str, Any]) -> None:
-        self.applications().insert(index, record)
-        self._maybe_save()
-
     @staticmethod
     def unique_id(base: str, existing: dict[str, Any]) -> str:
         if base not in existing:

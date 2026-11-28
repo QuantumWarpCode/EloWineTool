@@ -403,7 +403,9 @@ def scan_directory(
     return sorted(results)
 
 
-def _warn_missing_directory(path: Path) -> None:
+def _warn_missing_directory(path: Path, strict: bool) -> None:
+    if strict:
+        raise EWTError(f"Directory not found: {path}")
     print(f"warning: skipping missing directory: {path}", file=sys.stderr)
 
 
@@ -423,7 +425,13 @@ def scan_for_games(directory: str | Path, store: Store, settings: Settings, runn
     return created
 
 
-def import_apks(store: Store, settings: Settings, runners: list[Runner], directories: Iterable[str | Path] | None = None) -> int:
+def import_apks(
+    store: Store,
+    settings: Settings,
+    runners: list[Runner],
+    directories: Iterable[str | Path] | None = None,
+    strict: bool = False,
+) -> int:
     runner = next(
         (r for r in runners if r.type == "waydroid" and r.installed and r.enabled),
         None,
@@ -441,7 +449,7 @@ def import_apks(store: Store, settings: Settings, runners: list[Runner], directo
         for directory in paths:
             root = expand(directory)
             if not root.is_dir():
-                _warn_missing_directory(root)
+                _warn_missing_directory(root, strict)
                 continue
             for apk in scan_directory(root, {".apk"}, max_depth=2):
                 key = str(apk)
@@ -533,7 +541,13 @@ def _dos_entries(root: Path, max_depth: int = 7) -> list[tuple[Path, Path]]:
     return entries
 
 
-def import_roms(store: Store, settings: Settings, runners: list[Runner], directories: Iterable[str | Path] | None = None) -> int:
+def import_roms(
+    store: Store,
+    settings: Settings,
+    runners: list[Runner],
+    directories: Iterable[str | Path] | None = None,
+    strict: bool = False,
+) -> int:
     retro = next((r for r in runners if r.type == "retroarch" and r.installed and r.enabled), None)
     standalone: dict[str, Runner] = {}
     for runner in runners:
@@ -552,7 +566,7 @@ def import_roms(store: Store, settings: Settings, runners: list[Runner], directo
         for directory in paths:
             root = expand(directory)
             if not root.is_dir():
-                _warn_missing_directory(root)
+                _warn_missing_directory(root, strict)
                 continue
             for rom in scan_directory(root, extensions, max_depth=4):
                 suffix = rom.suffix.lower()
@@ -607,15 +621,3 @@ def import_roms(store: Store, settings: Settings, runners: list[Runner], directo
                 known_exe.add(key)
                 created += 1
     return created
-
-
-def find_game_executable(store: Store, game_id: str) -> Path | None:
-    game = store.get_game(game_id)
-    if not game:
-        raise EWTError(f"Unknown game {game_id!r}")
-    for key in ("exe", "rom", "apk"):
-        if game.get(key):
-            path = expand(game[key])
-            if path.exists():
-                return path
-    return None

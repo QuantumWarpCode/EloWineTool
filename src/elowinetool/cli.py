@@ -396,10 +396,16 @@ def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
         created, updated = import_steam(ctx.store, ctx.settings, ctx.runners)
         ctx.emit({"created": created, "updated": updated}, f"Steam import: {created} new, {updated} updated.")
     elif action == "import-roms":
-        count = import_roms(ctx.store, ctx.settings, ctx.runners, args.directories)
+        count = import_roms(
+            ctx.store, ctx.settings, ctx.runners, args.directories,
+            strict=bool(args.directories),
+        )
         ctx.emit({"added": count}, f"Added {count} ROM(s).")
     elif action == "import-apks":
-        count = import_apks(ctx.store, ctx.settings, ctx.runners, args.directories)
+        count = import_apks(
+            ctx.store, ctx.settings, ctx.runners, args.directories,
+            strict=bool(args.directories),
+        )
         ctx.emit({"added": count}, f"Added {count} Android game(s).")
     elif action == "import-launchers":
         counts = import_launchers(ctx.store, ctx.runners, args.launchers or LAUNCHERS)

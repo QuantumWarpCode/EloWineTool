@@ -486,7 +486,7 @@ class App:
             return
 
         def task() -> None:
-            count = import_roms(self.ctx.store, self.ctx.settings, self.ctx.runners, [path])
+            count = import_roms(self.ctx.store, self.ctx.settings, self.ctx.runners, [path], strict=True)
             self.log(f"Added {count} ROMs")
             self.GLib.idle_add(self.refresh_games)
 
@@ -498,7 +498,7 @@ class App:
             return
 
         def task() -> None:
-            count = import_apks(self.ctx.store, self.ctx.settings, self.ctx.runners, [path])
+            count = import_apks(self.ctx.store, self.ctx.settings, self.ctx.runners, [path], strict=True)
             self.log(f"Added {count} Android games")
             self.GLib.idle_add(self.refresh_games)
 
