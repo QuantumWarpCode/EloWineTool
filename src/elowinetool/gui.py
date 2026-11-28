@@ -27,6 +27,7 @@ from .lutris_config import (
 from .minecraft import import_minecraft
 from .models import PREFIX_TYPES, Runner
 from .prefix_fields import PREFIX_CONFIG_CHOICES, build_prefix_changes, prefix_config_values
+from .prefix_health import collect_health
 from .prefix_run import create_shortcut, describe_run, run_exe
 from .prefix_templates import (
     apply_template,
@@ -56,15 +57,6 @@ from .winetricks import apply_verbs, describe_apply, list_verbs, normalize_verbs
 # inert: it documents where a planned feature will live without claiming the
 # feature already exists. Keys are used by the tab builders and by tests.
 PLANNED_GUI_SLOTS: dict[str, dict[str, str]] = {
-    "health": {
-        "plan": "Tier 2 item 6",
-        "title": "Prefix health dashboard",
-        "description": (
-            "Show Wine version, architecture, missing Gecko/Mono hints, DLL "
-            "overrides, disk use, drive mapping and broken shortcuts, with safe "
-            "repair actions."
-        ),
-    },
     "programs": {
         "plan": "Tier 2 item 8",
         "title": "Installed-programs inventory",
@@ -1049,8 +1041,7 @@ class App:
             self._build_prefix_templates_panel(), Gtk.Label(label="Templates"),
         )
         self.prefix_tools.append_page(
-            self._planned_panel("health", [("Run checks", "health")]),
-            Gtk.Label(label="Health"),
+            self._build_prefix_health_panel(), Gtk.Label(label="Health"),
         )
         self.prefix_tools.append_page(
             self._planned_panel(
@@ -1128,6 +1119,39 @@ class App:
         seed_scrolled.add(seed_view)
         seed_scrolled.set_min_content_height(80)
         box.pack_start(seed_scrolled, True, True, 0)
+        return box
+
+    def _build_prefix_health_panel(self) -> Any:
+        Gtk = self.Gtk
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+        heading = Gtk.Label(label="<b>Prefix health (read-only)</b>", xalign=0.0)
+        heading.set_use_markup(True)
+        box.pack_start(heading, False, False, 0)
+        box.pack_start(
+            Gtk.Label(
+                label="Select a prefix on the Prefixes page, then run checks. "
+                "Nothing is installed, written or repaired by this report.",
+                xalign=0.0,
+            ),
+            False, False, 0,
+        )
+        self.health_status = Gtk.Label(
+            label="No prefix checked yet", xalign=0.0,
+        )
+        box.pack_start(self.health_status, False, False, 0)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        toolbar.pack_start(
+            self.button("Run checks", self.on_prefix_health), False, False, 0,
+        )
+        box.pack_start(toolbar, False, False, 0)
+        self.health_store, health_view = self.make_tree(
+            ["Status", "Check", "Detail"], [str, str, str],
+        )
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(health_view)
+        scrolled.set_min_content_height(260)
+        box.pack_start(scrolled, True, True, 0)
         return box
 
     def refresh_prefixes(self) -> None:
@@ -1275,6 +1299,35 @@ class App:
         self.ctx.store.remove_template(template["id"])
         self.refresh_prefixes()
         self.log(f"Deleted template {template['name']}")
+
+    def on_prefix_health(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
+            self.show_error("Select a prefix on the Prefixes page first")
+            return
+        self.health_status.set_text(f"Checking {prefix['name']} ...")
+
+        def task() -> Any:
+            return collect_health(prefix, self.ctx.runners, self.ctx.paths.desktop_dir)
+
+        self.async_task(task, done=self._show_health_report)
+
+    def _show_health_report(self, report: Any) -> None:
+        if not report:
+            self.health_status.set_text("Health check failed; see the log")
+            return
+        summary = report["summary"]
+        self.health_status.set_text(
+            f"{report['prefix_name']}: {summary['error']} error(s), "
+            f"{summary['warning']} warning(s), {summary['info']} info, "
+            f"{summary['ok']} ok"
+        )
+        self.health_store.clear()
+        for check in report["checks"]:
+            self.health_store.append([
+                check["status"].upper(), check["label"], check["detail"],
+            ])
+        self.log(f"Health report ready for {report['prefix_name']}")
 
     def _prefix_run_dialog(self, title: str, shortcut: bool) -> tuple[Any, str, str, str, str] | None:
         Gtk = self.Gtk

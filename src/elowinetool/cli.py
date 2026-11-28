@@ -49,6 +49,7 @@ from .minecraft import detect_minecraft, import_minecraft
 from .models import PREFIX_TYPES, RUNNER_TYPES, STEAM_TOOL_TYPES, Runner
 from .paths import Paths
 from .prefix_fields import parse_prefix_edits, prefix_config, prefix_config_values
+from .prefix_health import collect_health, describe_health
 from .prefix_run import create_shortcut, describe_run, run_exe
 from .prefix_templates import (
     apply_template,
@@ -267,6 +268,10 @@ def cmd_prefixes(args: argparse.Namespace, ctx: Context) -> None:
 
         data = dict(prefix, paths={k: str(v) for k, v in prefix_paths(prefix).items()}, games=games)
         ctx.emit(data, lambda: _prefix_info_text(prefix, games))
+    elif action == "health":
+        prefix = _prefix_by_id(ctx, args.id)
+        report = collect_health(prefix, ctx.runners, ctx.paths.desktop_dir)
+        ctx.emit(report, lambda: describe_health(report))
     elif action == "run":
         prefix = _prefix_by_id(ctx, args.id)
         runner = ctx.runner(args.runner, prefix=prefix)
@@ -927,6 +932,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_delete = prefixes_sub.add_parser("delete"); p_delete.add_argument("id"); p_delete.add_argument("--keep-files", action="store_true")
     p_delete.add_argument("--force", action="store_true", help="also delete files from externally owned prefixes")
     p_info = prefixes_sub.add_parser("info"); p_info.add_argument("id")
+    p_health = prefixes_sub.add_parser("health", help="read-only prefix diagnostics")
+    p_health.add_argument("id")
     p_config = prefixes_sub.add_parser("config", help="read or edit prefix Wine/Proton settings")
     p_config.add_argument("id"); p_config.add_argument("values", nargs="*", help="key=value pairs; omit to read")
     for action in ("winecfg", "regedit", "repair"):

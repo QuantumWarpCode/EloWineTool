@@ -88,6 +88,15 @@ from elowinetool.prefix_fields import (  # noqa: E402
     prefix_config_env,
     prefix_config_values,
 )
+from elowinetool.prefix_health import (  # noqa: E402
+    ERROR,
+    INFO,
+    OK,
+    WARNING,
+    collect_health,
+    describe_health,
+    human_size,
+)
 from elowinetool.prefix_run import (  # noqa: E402
     create_shortcut,
     describe_run,
@@ -2425,7 +2434,7 @@ class TestPlannedGuiSlots(unittest.TestCase):
     @unittest.skipIf(not PLANNED_GUI_SLOTS, GUI_IMPORT_ERROR or "GUI unavailable")
     def test_every_roadmap_slot_is_documented(self):
         expected = {
-            "health", "programs", "drives", "backup", "suggestions",
+            "programs", "drives", "backup", "suggestions",
             "profiles", "portability", "controller",
         }
         self.assertEqual(set(PLANNED_GUI_SLOTS), expected)
@@ -2437,8 +2446,99 @@ class TestPlannedGuiSlots(unittest.TestCase):
 
     @unittest.skipIf(not PLANNED_GUI_SLOTS, GUI_IMPORT_ERROR or "GUI unavailable")
     def test_slot_note_identifies_the_plan_item(self):
-        self.assertIn("Tier 2 item 6", planned_slot_note("health"))
-        self.assertIn("Prefix health dashboard", planned_slot_note("health"))
+        self.assertIn("Tier 2 item 8", planned_slot_note("programs"))
+        self.assertIn("Installed-programs inventory", planned_slot_note("programs"))
+
+
+class TestPrefixHealth(unittest.TestCase):
+    """Health checks are read-only and report useful prefix state."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.paths = Paths(self.root / "config", self.root / "data")
+        self.store = Store(self.paths)
+        self.runner = Runner(
+            id="wine-test", name="Wine", type="wine", version="9.0",
+            binary=Path("/usr/bin/wine"),
+        )
+        self.prefix_dir = self.root / "prefixes" / "main"
+        (self.prefix_dir / "drive_c" / "windows" / "system32").mkdir(parents=True)
+        (self.prefix_dir / "drive_c" / "windows" / "syswow64").mkdir()
+        (self.prefix_dir / "dosdevices").mkdir()
+        (self.prefix_dir / "dosdevices" / "c:").symlink_to("../drive_c")
+        (self.prefix_dir / "dosdevices" / "z:").symlink_to("/")
+        self.prefix = {
+            "id": "main", "name": "Main", "path": str(self.prefix_dir), "arch": "win64",
+            "runner_id": "wine-test",
+            "config": {"dll_overrides": "dinput8=n,b", "env": {"WINEDEBUG": "-all"}},
+        }
+        self.store.add_prefix(dict(self.prefix))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _check(self, report, check_id):
+        return next(item for item in report["checks"] if item["id"] == check_id)
+
+    def test_healthy_prefix_reports_ok_with_details(self):
+        report = collect_health(self.prefix, [self.runner], self.paths.desktop_dir)
+        by_id = {item["id"]: item for item in report["checks"]}
+        self.assertEqual(by_id["directory"]["status"], OK)
+        self.assertEqual(by_id["drive_c"]["status"], OK)
+        self.assertEqual(by_id["architecture"]["status"], OK)
+        self.assertEqual(by_id["runner"]["status"], OK)
+        self.assertIn("Wine 9.0", by_id["runner"]["detail"])
+        self.assertIn("dinput8=n,b", by_id["overrides"]["detail"])
+        self.assertIn("WINEDEBUG=-all", by_id["env"]["detail"])
+        self.assertIn("C:, Z:", by_id["drives"]["detail"])
+        self.assertEqual(report["status"], OK)
+        self.assertEqual(report["summary"]["error"], 0)
+
+    def test_missing_directory_reports_error_without_creating_it(self):
+        prefix = dict(self.prefix, path=str(self.root / "gone"))
+        report = collect_health(prefix, [self.runner], self.paths.desktop_dir)
+        self.assertEqual(self._check(report, "directory")["status"], ERROR)
+        self.assertEqual(report["status"], ERROR)
+        self.assertFalse((self.root / "gone").exists())
+
+    def test_missing_runner_and_uninitialized_prefix_are_warnings(self):
+        prefix = dict(self.prefix, runner_id="missing", path=str(self.root / "empty"))
+        (self.root / "empty").mkdir()
+        report = collect_health(prefix, [self.runner], self.paths.desktop_dir)
+        self.assertEqual(self._check(report, "runner")["status"], ERROR)
+        self.assertEqual(self._check(report, "drive_c")["status"], WARNING)
+
+    def test_external_prefix_is_not_modified(self):
+        prefix = dict(self.prefix, external=True)
+        before = {p.name for p in self.prefix_dir.rglob("*")}
+        report = collect_health(prefix, [self.runner], self.paths.desktop_dir)
+        self.assertEqual(self._check(report, "directory")["status"], INFO)
+        self.assertIn("Externally owned", self._check(report, "directory")["detail"])
+        after = {p.name for p in self.prefix_dir.rglob("*")}
+        self.assertEqual(before, after)
+
+    def test_broken_shortcut_is_reported(self):
+        entry = self.paths.desktop_dir / "ewt-main-demo.desktop"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text(
+            "[Desktop Entry]\nExec=ewt prefixes run main /does/not/exist.exe\n",
+            encoding="utf-8",
+        )
+        report = collect_health(self.prefix, [self.runner], self.paths.desktop_dir)
+        self.assertEqual(self._check(report, "shortcuts")["status"], WARNING)
+        self.assertIn("ewt-main-demo.desktop", self._check(report, "shortcuts")["detail"])
+
+    def test_describe_health_renders_summary(self):
+        report = collect_health(self.prefix, [self.runner], self.paths.desktop_dir)
+        text = describe_health(report)
+        self.assertIn("Prefix: Main", text)
+        self.assertIn("Status: ok", text)
+        self.assertIn("[OK] Runner: Wine 9.0", text)
+
+    def test_human_size(self):
+        self.assertEqual(human_size(512), "512 B")
+        self.assertEqual(human_size(2048), "2.0 KiB")
 
 
 class TestPrefixTemplates(unittest.TestCase):
@@ -2605,6 +2705,9 @@ class TestNewCliCommands(unittest.TestCase):
         args = parser.parse_args(["prefixes", "shortcut", "p", "/tmp/game.exe", "--name", "Demo"])
         self.assertEqual(args.action, "shortcut")
         self.assertEqual(args.name, "Demo")
+        args = parser.parse_args(["prefixes", "health", "p"])
+        self.assertEqual(args.action, "health")
+        self.assertEqual(args.id, "p")
 
     def test_parser_accepts_config_commands(self):
         parser = build_parser()
