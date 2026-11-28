@@ -44,6 +44,101 @@ from .utils import (
 from .winetricks import apply_verbs, describe_apply, list_verbs, normalize_verbs, save_verb_set
 
 
+# GUI slots reserved for the local PLAN.md roadmap. Each panel is visible but
+# inert: it documents where a planned feature will live without claiming the
+# feature already exists. Keys are used by the tab builders and by tests.
+PLANNED_GUI_SLOTS: dict[str, dict[str, str]] = {
+    "run_exe": {
+        "plan": "Tier 1 item 5",
+        "title": "Run EXE / create shortcut in a prefix",
+        "description": (
+            "Use the selected prefix and launch machinery to run an executable "
+            "or create a desktop entry for that command."
+        ),
+    },
+    "templates": {
+        "plan": "Tier 1 item 2",
+        "title": "Prefix templates and clone",
+        "description": (
+            "Save and restore Windows version, architecture, DLL overrides, "
+            "environment, runner, renderer, audio and a verb set. Clone managed "
+            "prefixes without touching Lutris-owned prefixes."
+        ),
+    },
+    "health": {
+        "plan": "Tier 2 item 6",
+        "title": "Prefix health dashboard",
+        "description": (
+            "Show Wine version, architecture, missing Gecko/Mono hints, DLL "
+            "overrides, disk use, drive mapping and broken shortcuts, with safe "
+            "repair actions."
+        ),
+    },
+    "programs": {
+        "plan": "Tier 2 item 8",
+        "title": "Installed-programs inventory",
+        "description": (
+            "List programs detected in drive_c and registry uninstall keys, with "
+            "actions to create a game entry or shortcut."
+        ),
+    },
+    "drives": {
+        "plan": "Tier 2 item 9",
+        "title": "Drive-letter mapping manager",
+        "description": (
+            "View and manage mapped drives inside a prefix, with clear warnings "
+            "for external or Lutris-owned prefixes."
+        ),
+    },
+    "backup": {
+        "plan": "Tier 2 item 7",
+        "title": "Prefix backup and restore profiles",
+        "description": (
+            "Export prefix metadata and optionally archive the prefix directory "
+            "to a user-chosen location. Backups never go into the repository."
+        ),
+    },
+    "suggestions": {
+        "plan": "Tier 2 item 10",
+        "title": "Dependency and fix suggestions",
+        "description": (
+            "Suggest curated fixes or winetricks verbs from game/prefix metadata. "
+            "The user still chooses and confirms every install."
+        ),
+    },
+    "profiles": {
+        "plan": "Tier 2 item 11",
+        "title": "Performance profiles",
+        "description": (
+            "Save presets for DXVK HUD, MangoHud, vkBasalt, FSR, frame cap and "
+            "sync mode, layered on top of the existing wrapper system."
+        ),
+    },
+    "portability": {
+        "plan": "Tier 2 item 12",
+        "title": "Game/prefix config export and import",
+        "description": (
+            "Share settings as JSON profiles without including personal paths, "
+            "secrets or bundled binaries."
+        ),
+    },
+    "controller": {
+        "plan": "Tier 3 item 14",
+        "title": "Controller profile handoff",
+        "description": (
+            "Store per-game controller profile notes and hand off to Steam Input "
+            "or Gamescope without implementing a new remapper."
+        ),
+    },
+}
+
+
+def planned_slot_note(key: str) -> str:
+    """Human-readable tooltip for a reserved GUI slot."""
+    slot = PLANNED_GUI_SLOTS[key]
+    return f"Planned ({slot['plan']}): {slot['title']}"
+
+
 def game_row(game: dict[str, Any], runner: Runner | None) -> list[str]:
     """Build a games-list row whose first column is the stable game ID."""
     target = game.get("exe") or game.get("rom") or game.get("apk") or "-"
@@ -221,6 +316,39 @@ class App:
         widget = self.Gtk.Button(label=label)
         widget.connect("clicked", callback)
         return widget
+
+    def planned_button(self, label: str, slot: str) -> Any:
+        """An inert button marking where a planned feature's action will go."""
+        widget = self.Gtk.Button(label=label)
+        widget.set_sensitive(False)
+        widget.set_tooltip_text(planned_slot_note(slot))
+        return widget
+
+    def _planned_panel(
+        self, slot: str, actions: list[tuple[str, str]] | None = None,
+    ) -> Any:
+        """Build a reserved, clearly-labelled panel for a roadmap feature."""
+        Gtk = self.Gtk
+        info = PLANNED_GUI_SLOTS[slot]
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(12)
+        heading = Gtk.Label(label=f"<b>{info['title']}</b>", xalign=0.0)
+        heading.set_use_markup(True)
+        box.pack_start(heading, False, False, 0)
+        badge = Gtk.Label(
+            label=f"PLANNED - {info['plan']} - reserved for a future release",
+            xalign=0.0,
+        )
+        box.pack_start(badge, False, False, 0)
+        body = Gtk.Label(label=info["description"], xalign=0.0)
+        body.set_line_wrap(True)
+        box.pack_start(body, False, False, 0)
+        if actions:
+            toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            for label, action_slot in actions:
+                toolbar.pack_start(self.planned_button(label, action_slot), False, False, 0)
+            box.pack_start(toolbar, False, False, 0)
+        return box
 
     def make_tree(self, columns: list[str], types: list[type]) -> tuple[Any, Any]:
         store = self.Gtk.ListStore(*types)
@@ -485,6 +613,10 @@ class App:
         configuration_row("Source", source)
         notes = Gtk.Entry(text=config["notes"])
         configuration_row("Notes", notes)
+        controller = Gtk.CheckButton(label="Controller profile handoff (planned)")
+        controller.set_sensitive(False)
+        controller.set_tooltip_text(planned_slot_note("controller"))
+        configuration_row("", controller)
 
         dialog.show_all()
         result = dialog.run()
@@ -888,8 +1020,8 @@ class App:
         scrolled = Gtk.ScrolledWindow()
         scrolled.add(prefixes_view)
         self.prefixes_view = prefixes_view
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        box.set_border_width(8)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        page.set_border_width(8)
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         for label, callback in (
             ("Create", self.on_create_prefix), ("Delete", self.on_delete_prefix),
@@ -901,9 +1033,71 @@ class App:
             ("Repair", self.on_prefix_tool("repair")),
         ):
             toolbar.pack_start(self.button(label, callback), False, False, 0)
-        box.pack_start(toolbar, False, False, 0)
+        toolbar.pack_start(self.planned_button("Run EXE", "run_exe"), False, False, 0)
+        toolbar.pack_start(self.planned_button("Shortcut", "run_exe"), False, False, 0)
+        page.pack_start(toolbar, False, False, 0)
+        page.pack_start(scrolled, True, True, 0)
+
+        # Reserve stable homes for the rest of the prefix roadmap. These
+        # sub-tabs are visible now so the features can land without another
+        # layout change, but their controls stay inert until implemented.
+        self.prefix_tools = Gtk.Notebook()
+        self.prefix_tools.append_page(page, Gtk.Label(label="Prefixes"))
+        self.prefix_tools.append_page(
+            self._build_prefix_templates_panel(), Gtk.Label(label="Templates"),
+        )
+        self.prefix_tools.append_page(
+            self._planned_panel("health", [("Run checks", "health")]),
+            Gtk.Label(label="Health"),
+        )
+        self.prefix_tools.append_page(
+            self._planned_panel(
+                "programs",
+                [
+                    ("Scan programs", "programs"),
+                    ("Add as game", "programs"),
+                    ("Create shortcut", "programs"),
+                ],
+            ),
+            Gtk.Label(label="Programs"),
+        )
+        self.prefix_tools.append_page(
+            self._planned_panel(
+                "drives", [("Add drive", "drives"), ("Remove drive", "drives")],
+            ),
+            Gtk.Label(label="Drives"),
+        )
+        self.prefix_tools.append_page(
+            self._planned_panel(
+                "backup", [("Export prefix", "backup"), ("Restore prefix", "backup")],
+            ),
+            Gtk.Label(label="Backup"),
+        )
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.pack_start(self.prefix_tools, True, True, 0)
+        self.notebook.append_page(outer, Gtk.Label(label="Prefixes"))
+
+    def _build_prefix_templates_panel(self) -> Any:
+        Gtk = self.Gtk
+        box = self._planned_panel(
+            "templates",
+            [
+                ("Save template", "templates"), ("Apply template", "templates"),
+                ("Clone prefix", "templates"), ("Delete template", "templates"),
+            ],
+        )
+        self.template_store, template_view = self.make_tree(
+            ["Saved verb set", "Verbs"], [str, str],
+        )
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(template_view)
+        scrolled.set_min_content_height(140)
+        box.pack_start(
+            Gtk.Label(label="Saved verb sets (seed data for future templates)", xalign=0.0),
+            False, False, 0,
+        )
         box.pack_start(scrolled, True, True, 0)
-        self.notebook.append_page(box, Gtk.Label(label="Prefixes"))
+        return box
 
     def refresh_prefixes(self) -> None:
         self.prefixes_store.clear()
@@ -913,6 +1107,9 @@ class App:
                 prefix["name"], prefix.get("arch", ""), runner.name if runner else prefix.get("runner_id") or "-",
                 prefix["path"],
             ])
+        self.template_store.clear()
+        for item in self.ctx.store.verb_sets().values():
+            self.template_store.append([item["name"], " ".join(item["verbs"])])
 
     def _selected_prefix(self) -> dict[str, Any] | None:
         row = self.selected(self.prefixes_view)
@@ -1234,10 +1431,11 @@ class App:
     # -- Config bridge --------------------------------------------------
     def _build_config_tab(self) -> None:
         Gtk = self.Gtk
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        box.set_border_width(8)
-        box.pack_start(Gtk.Label(label="Lutris game configuration", xalign=0.0), False, False, 0)
-
+        lutris_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        lutris_page.set_border_width(8)
+        lutris_page.pack_start(
+            Gtk.Label(label="Lutris game configuration", xalign=0.0), False, False, 0,
+        )
         self.lutris_config_store, lutris_view = self.make_tree(
             ["ID", "Name", "Runner", "Prefix", "Wine version", "Config file"],
             [str, str, str, str, str, str],
@@ -1253,11 +1451,14 @@ class App:
             ("Edit", self.on_lutris_config_edit),
         ):
             lutris_toolbar.pack_start(self.button(label, callback), False, False, 0)
-        box.pack_start(lutris_toolbar, False, False, 0)
-        box.pack_start(lutris_scrolled, True, True, 0)
+        lutris_page.pack_start(lutris_toolbar, False, False, 0)
+        lutris_page.pack_start(lutris_scrolled, True, True, 0)
 
-        box.pack_start(
-            Gtk.Label(label="Launcher configuration (read-only)", xalign=0.0), False, False, 0,
+        launcher_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        launcher_page.set_border_width(8)
+        launcher_page.pack_start(
+            Gtk.Label(label="Launcher configuration (read-only)", xalign=0.0),
+            False, False, 0,
         )
         self.launcher_config_store, launcher_view = self.make_tree(
             ["Launcher", "Name", "Config file", "Summary"], [str, str, str, str],
@@ -1267,10 +1468,30 @@ class App:
         launcher_scrolled.set_min_content_height(140)
         self.launcher_config_view = launcher_view
         launcher_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        launcher_toolbar.pack_start(self.button("Details", self.on_launcher_config_info), False, False, 0)
-        box.pack_start(launcher_toolbar, False, False, 0)
-        box.pack_start(launcher_scrolled, True, True, 0)
-        self.notebook.append_page(box, Gtk.Label(label="Config"))
+        launcher_toolbar.pack_start(
+            self.button("Details", self.on_launcher_config_info), False, False, 0,
+        )
+        launcher_page.pack_start(launcher_toolbar, False, False, 0)
+        launcher_page.pack_start(launcher_scrolled, True, True, 0)
+
+        # Performance profiles and config portability share this slot so the
+        # preset system can build on the same JSON profile format later.
+        self.config_tools = Gtk.Notebook()
+        self.config_tools.append_page(lutris_page, Gtk.Label(label="Lutris"))
+        self.config_tools.append_page(launcher_page, Gtk.Label(label="Launchers"))
+        self.config_tools.append_page(
+            self._planned_panel(
+                "profiles",
+                [
+                    ("Save preset", "profiles"), ("Apply preset", "profiles"),
+                    ("Export config", "portability"), ("Import config", "portability"),
+                ],
+            ),
+            Gtk.Label(label="Profiles"),
+        )
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.pack_start(self.config_tools, True, True, 0)
+        self.notebook.append_page(outer, Gtk.Label(label="Config"))
 
     def refresh_config(self) -> None:
         self.refresh_lutris_configs()
@@ -1433,6 +1654,9 @@ class App:
             ("Edit recipe", self.on_edit_recipe), ("Details", self.on_fix_info),
         ):
             toolbar.pack_start(self.button(label, callback), False, False, 0)
+        toolbar.pack_start(
+            self.planned_button("Suggest fixes", "suggestions"), False, False, 0,
+        )
         box.pack_start(toolbar, False, False, 0)
         box.pack_start(scrolled, True, True, 0)
         self.notebook.append_page(box, Gtk.Label(label="Fixes"))
@@ -1602,6 +1826,18 @@ class App:
             False, False, 0,
         )
         box.pack_start(steam_box, False, False, 0)
+
+        box.pack_start(
+            Gtk.Label(label="Profiles & portability (planned)", xalign=0.0), False, False, 0,
+        )
+        portability = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, slot in (
+            ("Performance profiles", "profiles"),
+            ("Export config", "portability"),
+            ("Import config", "portability"),
+        ):
+            portability.pack_start(self.planned_button(label, slot), False, False, 0)
+        box.pack_start(portability, False, False, 0)
 
         box.pack_start(Gtk.Label(label="Updates", xalign=0.0), False, False, 0)
         updates = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)

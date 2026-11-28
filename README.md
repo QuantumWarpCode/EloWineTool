@@ -187,12 +187,30 @@ External config writes to Steam and Lutris always show a unified diff first. In 
 - **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. The edit dialog has a **Gamescope** selector on the main form and **More per-game settings** for prefix, Steam handoff, launch command, wrapper overrides, environment variables, platform IDs, cover, source and notes.
 - **Launchers** — inventory of launcher apps/storefront clients with metadata import.
 - **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters.
-- **Prefixes** — prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser** and Wine/Proton tools.
-- **Config** — Lutris game config inspector/editor and read-only Bottles/Heroic/itch/Lutris config views.
+- **Prefixes** — a **Prefixes** page with prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser** and Wine/Proton tools. Reserved sub-tabs: **Templates**, **Health**, **Programs**, **Drives** and **Backup**.
+- **Config** — a **Lutris** page (game config inspector/editor), a **Launchers** page (read-only Bottles/Heroic/itch/Lutris config views) and a reserved **Profiles** page.
 - **Fixes** — curated fix recipes and application history.
 - **Settings** — all import actions, paths, wrapper preferences, **Edit Steam options**, **Sync Steam launch options** and **Update from GitHub**.
 
 Steam must be fully exited before editing or syncing Launch Options; otherwise Steam can overwrite them when it closes. Lutris config edits and Steam writes show a diff and create a timestamped backup before they touch the original file.
+
+### Reserved GUI slots
+
+The layout deliberately leaves labelled, inert slots for the local feature roadmap, so planned features get a stable home without another redesign. Disabled buttons explain the plan item in their tooltip; nothing is installed, downloaded or written by these placeholders.
+
+| Slot | Location | Planned feature |
+| --- | --- | --- |
+| Run EXE / Shortcut | Prefixes toolbar | Run an arbitrary EXE in a prefix or create its shortcut (Tier 1 item 5) |
+| Templates | Prefixes sub-tab | Prefix templates and clone; saved verb sets are shown as seed data (Tier 1 item 2) |
+| Health | Prefixes sub-tab | Prefix health dashboard (Tier 2 item 6) |
+| Programs | Prefixes sub-tab | Installed-programs inventory (Tier 2 item 8) |
+| Drives | Prefixes sub-tab | Drive-letter mapping manager (Tier 2 item 9) |
+| Backup | Prefixes sub-tab | Prefix backup and restore profiles (Tier 2 item 7) |
+| Profiles | Config sub-tab | Performance profiles and config export/import (Tier 2 items 11-12) |
+| Suggest fixes | Fixes toolbar | Dependency and fix suggestions (Tier 2 item 10) |
+| Controller handoff | Game edit dialog | Controller profile notes for Steam Input/Gamescope (Tier 3 item 14) |
+
+Scope-expanding plan items (Lutris install scripts, PlayOnLinux online installers and runner downloaders) deliberately have no GUI slot; they still need an explicit scope decision before any interface is built.
 
 In the game edit dialog, wrapper selectors use **Use global setting**, **Always on** and **Never**. **Use global setting** removes that game's override; **Always on** forces Gamescope even on a handoff. Steam games still need EloWineTool's Gamescope prefix in Steam's own Launch Options, because Steam launches its own process.
 

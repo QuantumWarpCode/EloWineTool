@@ -51,9 +51,15 @@ from elowinetool.games import (  # noqa: E402
     make_game,
 )
 try:  # PyGObject is GUI-only; the CLI test suite must run without it.
-    from elowinetool.gui import game_row  # noqa: E402
+    from elowinetool.gui import (  # noqa: E402
+        PLANNED_GUI_SLOTS,
+        game_row,
+        planned_slot_note,
+    )
 except ImportError as exc:  # pragma: no cover - depends on the host
     game_row = None  # type: ignore[assignment]
+    PLANNED_GUI_SLOTS = {}  # type: ignore[assignment]
+    planned_slot_note = None  # type: ignore[assignment]
     GUI_IMPORT_ERROR = str(exc)
 else:
     GUI_IMPORT_ERROR = ""
@@ -2397,6 +2403,28 @@ class TestSteamConfigBridge(unittest.TestCase):
             options = steam_launch_options([root])
             self.assertEqual(options["221640"], "-a")
             self.assertEqual(options["221641"], "-b")
+
+
+class TestPlannedGuiSlots(unittest.TestCase):
+    """The GUI reserves labelled, inert slots for the PLAN.md roadmap."""
+
+    @unittest.skipIf(not PLANNED_GUI_SLOTS, GUI_IMPORT_ERROR or "GUI unavailable")
+    def test_every_roadmap_slot_is_documented(self):
+        expected = {
+            "run_exe", "templates", "health", "programs", "drives",
+            "backup", "suggestions", "profiles", "portability", "controller",
+        }
+        self.assertEqual(set(PLANNED_GUI_SLOTS), expected)
+        for key, info in PLANNED_GUI_SLOTS.items():
+            with self.subTest(slot=key):
+                self.assertIn("Tier", info["plan"])
+                self.assertTrue(info["title"])
+                self.assertTrue(info["description"])
+
+    @unittest.skipIf(not PLANNED_GUI_SLOTS, GUI_IMPORT_ERROR or "GUI unavailable")
+    def test_slot_note_identifies_the_plan_item(self):
+        self.assertIn("Tier 1 item 2", planned_slot_note("templates"))
+        self.assertIn("Prefix templates", planned_slot_note("templates"))
 
 
 class TestNewCliCommands(unittest.TestCase):
