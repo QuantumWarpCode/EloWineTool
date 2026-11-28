@@ -49,6 +49,14 @@ from .minecraft import detect_minecraft, import_minecraft
 from .models import PREFIX_TYPES, RUNNER_TYPES, STEAM_TOOL_TYPES, Runner
 from .paths import Paths
 from .prefix_fields import parse_prefix_edits, prefix_config, prefix_config_values
+from .prefix_run import create_shortcut, describe_run, run_exe
+from .prefix_templates import (
+    apply_template,
+    clone_prefix,
+    describe_template_apply,
+    template_from_prefix,
+    template_verbs,
+)
 from .prefixes import create_prefix, delete_prefix
 from .settings import Settings
 from .steam_config import apply_options as apply_steam_options, propose_changes as propose_steam_changes
@@ -59,6 +67,7 @@ from .utils import (
     expand,
     format_table,
     now_iso,
+    slugify,
     steam_is_running,
     steam_launch_options,
 )
@@ -258,6 +267,38 @@ def cmd_prefixes(args: argparse.Namespace, ctx: Context) -> None:
 
         data = dict(prefix, paths={k: str(v) for k, v in prefix_paths(prefix).items()}, games=games)
         ctx.emit(data, lambda: _prefix_info_text(prefix, games))
+    elif action == "run":
+        prefix = _prefix_by_id(ctx, args.id)
+        runner = ctx.runner(args.runner, prefix=prefix)
+        if args.dry_run:
+            preview = describe_run(args.exe, args.args or "", runner, prefix, ctx.settings, ctx.tools)
+            ctx.emit(
+                {"command": preview, "prefix": prefix["path"], "exe": args.exe}, preview,
+            )
+            return
+        proc = run_exe(
+            args.exe, args.args or "", runner, prefix, ctx.settings, ctx.paths, ctx.tools,
+            wait=not args.no_wait,
+            log_callback=(lambda _: None) if ctx.as_json else None,
+        )
+        ctx.emit(
+            {
+                "exe": args.exe, "prefix": prefix["path"],
+                "pid": getattr(proc, "pid", None),
+                "returncode": getattr(proc, "returncode", None),
+            },
+            f"Ran {args.exe} in prefix {prefix['name']}" if proc else "Dry run complete",
+        )
+    elif action == "shortcut":
+        prefix = _prefix_by_id(ctx, args.id)
+        runner = next(
+            (r for r in ctx.runners if r.id == (args.runner or prefix.get("runner_id"))), None,
+        )
+        path = create_shortcut(
+            args.name or "", args.exe, args.args or "", prefix,
+            runner.id if runner else None, ctx.paths,
+        )
+        ctx.emit({"path": str(path)}, f"Created prefix shortcut: {path}")
     elif action in {"winecfg", "regedit", "repair", "winetricks"}:
         prefix = _prefix_by_id(ctx, args.id)
         if action == "winetricks":
@@ -621,6 +662,84 @@ def cmd_verbs(args: argparse.Namespace, ctx: Context) -> None:
         ctx.emit({"removed": args.id}, f"Removed verb set {args.id}")
 
 
+def cmd_templates(args: argparse.Namespace, ctx: Context) -> None:
+    action = args.action
+    if action == "list":
+        items = list(ctx.store.templates().values())
+        ctx.emit(
+            items,
+            lambda: format_table(
+                ["ID", "NAME", "ARCH", "RUNNER", "VERBS"],
+                [
+                    (
+                        item["id"], item["name"], item.get("arch", ""),
+                        item.get("runner_id") or "-", " ".join(template_verbs(ctx.store, item)) or "-",
+                    )
+                    for item in items
+                ],
+            ),
+        )
+        return
+    if action == "info":
+        template = ctx.store.get_template(args.id)
+        if not template:
+            raise EWTError(f"Unknown template {args.id!r}")
+        data = dict(template, verbs=template_verbs(ctx.store, template))
+        ctx.emit(data, lambda: "\n".join(f"{key}: {value}" for key, value in data.items()))
+        return
+    if action == "save":
+        prefix = _prefix_by_id(ctx, args.from_id)
+        record = template_from_prefix(
+            ctx.store, args.name, prefix, args.verbs or [], args.set_id, args.notes or "",
+        )
+        ctx.emit(record, f"Saved prefix template {record['name']} ({record['id']})")
+        return
+    if action == "apply":
+        prefix = _prefix_by_id(ctx, args.id)
+        template = ctx.store.get_template(args.template_id)
+        if not template:
+            raise EWTError(f"Unknown template {args.template_id!r}")
+        verbs = template_verbs(ctx.store, template)
+        if args.dry_run:
+            tool = ctx.tools.get("winetricks") or "winetricks"
+            preview = describe_template_apply(prefix, template, verbs, tool)
+            ctx.emit(
+                {
+                    "prefix": prefix["path"], "template": template["id"],
+                    "verbs": verbs, "preview": preview,
+                },
+                preview,
+            )
+            return
+        result = apply_template(ctx.store, prefix["id"], template["id"])
+        suffix = (
+            f" Pending verbs: {' '.join(verbs)} (run 'ewt verbs apply' to install)."
+            if verbs else ""
+        )
+        ctx.emit(result, f"Applied template {template['name']} to {prefix['name']}.{suffix}")
+        return
+    if action == "clone":
+        prefix = _prefix_by_id(ctx, args.id)
+        if args.dry_run:
+            base = slugify(args.name) or "prefix"
+            target = (Path(str(ctx.settings.get("prefixes_dir"))) / base).expanduser()
+            ctx.emit(
+                {"source": prefix["path"], "name": args.name, "target_hint": str(target)},
+                f"Would clone metadata from {prefix['name']} into a new prefix named {args.name}\n"
+                "The prefix directory is created on first use; no files are copied.",
+            )
+            return
+        clone = clone_prefix(ctx.store, prefix["id"], args.name, ctx.settings)
+        ctx.emit(
+            clone,
+            f"Cloned {prefix['name']} into {clone['name']} at {clone['path']} (metadata only)",
+        )
+        return
+    if action == "remove":
+        ctx.store.remove_template(args.id)
+        ctx.emit({"removed": args.id}, f"Removed prefix template {args.id}")
+
+
 def cmd_lutris(args: argparse.Namespace, ctx: Context) -> None:
     action = args.action
     if action == "list":
@@ -813,6 +932,10 @@ def build_parser() -> argparse.ArgumentParser:
     for action in ("winecfg", "regedit", "repair"):
         p = prefixes_sub.add_parser(action); p.add_argument("id"); p.add_argument("--runner")
     p_wt = prefixes_sub.add_parser("winetricks"); p_wt.add_argument("id"); p_wt.add_argument("verbs", nargs="*"); p_wt.add_argument("--runner"); p_wt.add_argument("--dry-run", action="store_true"); p_wt.add_argument("--tool")
+    p_run = prefixes_sub.add_parser("run", help="run an EXE inside a managed prefix")
+    p_run.add_argument("id"); p_run.add_argument("exe"); p_run.add_argument("--args"); p_run.add_argument("--runner"); p_run.add_argument("--no-wait", action="store_true"); p_run.add_argument("--dry-run", action="store_true")
+    p_short = prefixes_sub.add_parser("shortcut", help="create a desktop shortcut for an EXE in a prefix")
+    p_short.add_argument("id"); p_short.add_argument("exe"); p_short.add_argument("--name"); p_short.add_argument("--args"); p_short.add_argument("--runner")
 
     fixes = sub.add_parser("fixes", help="manage fix recipes")
     fixes_sub = fixes.add_subparsers(dest="action", required=True)
@@ -874,6 +997,19 @@ def build_parser() -> argparse.ArgumentParser:
     v_apply = verbs_sub.add_parser("apply"); v_apply.add_argument("id"); v_apply.add_argument("verbs", nargs="*"); v_apply.add_argument("--set", dest="set_id"); v_apply.add_argument("--runner"); v_apply.add_argument("--dry-run", action="store_true"); v_apply.add_argument("--tool")
     v_remove = verbs_sub.add_parser("remove-set"); v_remove.add_argument("id")
 
+    templates = sub.add_parser("templates", help="save, apply and clone prefix profiles")
+    templates_sub = templates.add_subparsers(dest="action", required=True)
+    templates_sub.add_parser("list")
+    t_info = templates_sub.add_parser("info"); t_info.add_argument("id")
+    t_save = templates_sub.add_parser("save")
+    t_save.add_argument("name"); t_save.add_argument("--from", dest="from_id", required=True)
+    t_save.add_argument("--set", dest="set_id"); t_save.add_argument("--verbs", nargs="*"); t_save.add_argument("--notes")
+    t_apply = templates_sub.add_parser("apply")
+    t_apply.add_argument("id"); t_apply.add_argument("template_id"); t_apply.add_argument("--dry-run", action="store_true")
+    t_clone = templates_sub.add_parser("clone")
+    t_clone.add_argument("id"); t_clone.add_argument("name"); t_clone.add_argument("--dry-run", action="store_true")
+    t_remove = templates_sub.add_parser("remove"); t_remove.add_argument("id")
+
     lutris = sub.add_parser("lutris", help="inspect and configure Lutris games")
     lutris_sub = lutris.add_subparsers(dest="action", required=True)
     lutris_sub.add_parser("list")
@@ -897,6 +1033,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace, Context], None]] = {
     "games": cmd_games,
     "launchers": cmd_launchers,
     "verbs": cmd_verbs,
+    "templates": cmd_templates,
     "lutris": cmd_lutris,
     "minecraft": cmd_minecraft,
     "config": cmd_config,

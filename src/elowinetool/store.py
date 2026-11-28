@@ -22,6 +22,7 @@ class Store:
             "prefixes": data.get("prefixes", {}) or {},
             "applications": data.get("applications", []) or [],
             "verb_sets": data.get("verb_sets", {}) or {},
+            "templates": data.get("templates", {}) or {},
             "created_at": data.get("created_at") or now_iso(),
             "updated_at": data.get("updated_at"),
         }
@@ -175,6 +176,34 @@ class Store:
 
     def remove_verb_set(self, set_id: str) -> None:
         self.verb_sets().pop(set_id, None)
+        self._maybe_save()
+
+    # -- prefix templates ------------------------------------------------
+    def templates(self) -> dict[str, dict[str, Any]]:
+        return self.data["templates"]
+
+    def get_template(self, template_id: str) -> dict[str, Any] | None:
+        return self.templates().get(template_id)
+
+    def add_template(self, record: dict[str, Any]) -> str:
+        templates = self.templates()
+        base = str(record.get("id") or slugify(record["name"]))
+        template_id = self.unique_id(base, templates)
+        record["id"] = template_id
+        record.setdefault("created_at", now_iso())
+        templates[template_id] = record
+        self._maybe_save()
+        return template_id
+
+    def update_template(self, template_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        record = self.templates()[template_id]
+        record.update(changes)
+        record["id"] = template_id
+        self._maybe_save()
+        return record
+
+    def remove_template(self, template_id: str) -> None:
+        self.templates().pop(template_id, None)
         self._maybe_save()
 
     @staticmethod

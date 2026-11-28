@@ -88,6 +88,20 @@ from elowinetool.prefix_fields import (  # noqa: E402
     prefix_config_env,
     prefix_config_values,
 )
+from elowinetool.prefix_run import (  # noqa: E402
+    create_shortcut,
+    describe_run,
+    run_exe,
+    synthetic_game,
+)
+from elowinetool.prefix_templates import (  # noqa: E402
+    apply_template,
+    clone_prefix,
+    describe_template_apply,
+    require_managed,
+    template_from_prefix,
+    template_verbs,
+)
 from elowinetool.prefixes import create_prefix, prefix_paths  # noqa: E402
 from elowinetool.steam_config import apply_options, propose_changes, propose_mapping_changes  # noqa: E402
 from elowinetool.settings import Settings  # noqa: E402
@@ -2411,8 +2425,8 @@ class TestPlannedGuiSlots(unittest.TestCase):
     @unittest.skipIf(not PLANNED_GUI_SLOTS, GUI_IMPORT_ERROR or "GUI unavailable")
     def test_every_roadmap_slot_is_documented(self):
         expected = {
-            "run_exe", "templates", "health", "programs", "drives",
-            "backup", "suggestions", "profiles", "portability", "controller",
+            "health", "programs", "drives", "backup", "suggestions",
+            "profiles", "portability", "controller",
         }
         self.assertEqual(set(PLANNED_GUI_SLOTS), expected)
         for key, info in PLANNED_GUI_SLOTS.items():
@@ -2423,11 +2437,175 @@ class TestPlannedGuiSlots(unittest.TestCase):
 
     @unittest.skipIf(not PLANNED_GUI_SLOTS, GUI_IMPORT_ERROR or "GUI unavailable")
     def test_slot_note_identifies_the_plan_item(self):
-        self.assertIn("Tier 1 item 2", planned_slot_note("templates"))
-        self.assertIn("Prefix templates", planned_slot_note("templates"))
+        self.assertIn("Tier 2 item 6", planned_slot_note("health"))
+        self.assertIn("Prefix health dashboard", planned_slot_note("health"))
+
+
+class TestPrefixTemplates(unittest.TestCase):
+    """Templates save/apply managed prefix metadata; clone never crosses ownership."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.paths = Paths(self.root / "config", self.root / "data")
+        self.settings = Settings(self.paths)
+        self.store = Store(self.paths)
+        self.prefix_dir = self.root / "prefixes" / "main"
+        self.prefix_dir.mkdir(parents=True)
+        self.prefix = {
+            "id": "main", "name": "Main", "path": str(self.prefix_dir), "arch": "win64",
+            "runner_id": "wine-test",
+            "config": {
+                "windows_version": "win10", "dxvk": True,
+                "dll_overrides": "dinput8=n,b", "renderer": "vulkan",
+            },
+        }
+        self.store.add_prefix(dict(self.prefix))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_external_prefix_is_rejected(self):
+        external = {"id": "steam", "name": "Steam prefix", "path": "/x", "external": True}
+        with self.assertRaisesRegex(EWTError, "owned by Steam or a launcher"):
+            require_managed(external)
+        with self.assertRaises(EWTError):
+            template_from_prefix(self.store, "T", external)
+        with self.assertRaises(EWTError):
+            clone_prefix(self.store, "steam2", "Copy", self.settings)
+
+    def test_save_apply_round_trip(self):
+        record = template_from_prefix(self.store, "Main profile", self.prefix)
+        self.assertEqual(record["arch"], "win64")
+        self.assertEqual(record["config"]["windows_version"], "win10")
+        self.assertTrue(record["config"]["dxvk"])
+
+        target_dir = self.root / "prefixes" / "target"
+        target_dir.mkdir(parents=True)
+        self.store.add_prefix({
+            "id": "target", "name": "Target", "path": str(target_dir), "arch": "win32",
+            "config": {"windows_version": "win7"},
+        })
+        result = apply_template(self.store, "target", record["id"])
+        target = result["prefix"]
+        self.assertEqual(target["arch"], "win64")
+        self.assertEqual(target["config"]["windows_version"], "win10")
+        self.assertTrue(target["config"]["dxvk"])
+
+    def test_saved_verb_set_is_included(self):
+        self.store.add_verb_set({"name": "Deps", "verbs": ["vcrun2022", "corefonts"]})
+        set_id = next(iter(self.store.verb_sets()))
+        record = template_from_prefix(
+            self.store, "With verbs", self.prefix, verbs=["dxvk"], verb_set_id=set_id,
+        )
+        self.assertEqual(
+            sorted(template_verbs(self.store, record)),
+            sorted(["dxvk", "vcrun2022", "corefonts"]),
+        )
+
+    def test_describe_apply_lists_verbs_without_installing(self):
+        self.store.add_verb_set({"name": "Deps", "verbs": ["corefonts"]})
+        set_id = next(iter(self.store.verb_sets()))
+        record = template_from_prefix(self.store, "T", self.prefix, verb_set_id=set_id)
+        preview = describe_template_apply(
+            self.prefix, record, template_verbs(self.store, record), "/usr/bin/winetricks",
+        )
+        self.assertIn("Pending winetricks verbs", preview)
+        self.assertIn("corefonts", preview)
+        self.assertIn("not applied by this action", preview)
+        self.assertEqual(self.store.prefixes()["main"]["config"]["dxvk"], True)
+
+    def test_clone_is_metadata_only_and_unique(self):
+        clone = clone_prefix(self.store, "main", "Main copy", self.settings)
+        self.assertEqual(clone["cloned_from"], "main")
+        self.assertEqual(clone["arch"], "win64")
+        self.assertEqual(clone["config"]["windows_version"], "win10")
+        self.assertFalse((self.root / "prefixes" / slugify(clone["name"])).exists())
+        self.assertNotEqual(clone["id"], "main")
+        with self.assertRaisesRegex(EWTError, "already exists"):
+            clone_prefix(self.store, "main", "Main copy", self.settings)
+
+
+class TestPrefixRun(unittest.TestCase):
+    """Arbitrary EXE launch and shortcut creation stay inside managed prefixes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.paths = Paths(self.root / "config", self.root / "data")
+        self.settings = Settings(self.paths)
+        self.runner = Runner(id="wine-test", name="Wine", type="wine", binary=Path("/usr/bin/wine"))
+        self.prefix_dir = self.root / "prefixes" / "main"
+        self.prefix_dir.mkdir(parents=True)
+        self.exe = self.root / "game.exe"
+        self.exe.write_text("not a real exe", encoding="utf-8")
+        self.prefix = {
+            "id": "main", "name": "Main", "path": str(self.prefix_dir), "arch": "win64",
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_synthetic_game_requires_existing_executable(self):
+        game = synthetic_game(str(self.exe), "--flag", "Demo")
+        self.assertEqual(game["exe"], str(self.exe))
+        self.assertEqual(game["args"], "--flag")
+        self.assertEqual(game["name"], "Demo")
+        with self.assertRaisesRegex(EWTError, "Executable not found"):
+            synthetic_game(str(self.root / "missing.exe"))
+
+    def test_describe_run_shows_command_without_launching(self):
+        preview = describe_run(
+            str(self.exe), "--flag", self.runner, self.prefix, self.settings, {},
+        )
+        self.assertIn("wine", preview)
+        self.assertIn("game.exe", preview)
+        self.assertIn("WINEPREFIX", preview)
+
+    def test_run_exe_dry_run_returns_none(self):
+        result = run_exe(
+            str(self.exe), "", self.runner, self.prefix, self.settings, self.paths, {},
+            dry_run=True, log_callback=lambda _: None,
+        )
+        self.assertIsNone(result)
+
+    def test_external_prefix_is_rejected(self):
+        external = dict(self.prefix, external=True)
+        with self.assertRaisesRegex(EWTError, "owned by Steam or a launcher"):
+            describe_run(str(self.exe), "", self.runner, external, self.settings, {})
+        with self.assertRaises(EWTError):
+            create_shortcut("Demo", str(self.exe), "", external, "wine-test", self.paths)
+
+    def test_shortcut_writes_desktop_entry(self):
+        path = create_shortcut(
+            "Demo", str(self.exe), "--flag", self.prefix, "wine-test", self.paths,
+        )
+        text = path.read_text(encoding="utf-8")
+        self.assertEqual(path.name, "ewt-main-demo.desktop")
+        self.assertIn("Name=Demo", text)
+        self.assertIn("ewt prefixes run main", text)
+        self.assertIn("--flag", text)
 
 
 class TestNewCliCommands(unittest.TestCase):
+    def test_parser_accepts_template_and_exe_commands(self):
+        parser = build_parser()
+        args = parser.parse_args(["templates", "save", "Profile", "--from", "p", "--set", "deps"])
+        self.assertEqual(args.command, "templates")
+        self.assertEqual(args.action, "save")
+        self.assertEqual(args.from_id, "p")
+        self.assertEqual(args.set_id, "deps")
+        args = parser.parse_args(["templates", "apply", "p", "t1", "--dry-run"])
+        self.assertTrue(args.dry_run)
+        args = parser.parse_args(["templates", "clone", "p", "Copy"])
+        self.assertEqual(args.name, "Copy")
+        args = parser.parse_args(["prefixes", "run", "p", "/tmp/game.exe", "--args=--windowed"])
+        self.assertEqual(args.action, "run")
+        self.assertEqual(args.exe, "/tmp/game.exe")
+        args = parser.parse_args(["prefixes", "shortcut", "p", "/tmp/game.exe", "--name", "Demo"])
+        self.assertEqual(args.action, "shortcut")
+        self.assertEqual(args.name, "Demo")
+
     def test_parser_accepts_config_commands(self):
         parser = build_parser()
         args = parser.parse_args(["--json", "prefixes", "config", "p", "dxvk=true"])

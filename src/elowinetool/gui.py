@@ -27,6 +27,14 @@ from .lutris_config import (
 from .minecraft import import_minecraft
 from .models import PREFIX_TYPES, Runner
 from .prefix_fields import PREFIX_CONFIG_CHOICES, build_prefix_changes, prefix_config_values
+from .prefix_run import create_shortcut, describe_run, run_exe
+from .prefix_templates import (
+    apply_template,
+    clone_prefix,
+    describe_template_apply,
+    template_from_prefix,
+    template_verbs,
+)
 from .prefixes import create_prefix, delete_prefix
 from .steam_config import (
     apply_options as apply_steam_options,
@@ -48,23 +56,6 @@ from .winetricks import apply_verbs, describe_apply, list_verbs, normalize_verbs
 # inert: it documents where a planned feature will live without claiming the
 # feature already exists. Keys are used by the tab builders and by tests.
 PLANNED_GUI_SLOTS: dict[str, dict[str, str]] = {
-    "run_exe": {
-        "plan": "Tier 1 item 5",
-        "title": "Run EXE / create shortcut in a prefix",
-        "description": (
-            "Use the selected prefix and launch machinery to run an executable "
-            "or create a desktop entry for that command."
-        ),
-    },
-    "templates": {
-        "plan": "Tier 1 item 2",
-        "title": "Prefix templates and clone",
-        "description": (
-            "Save and restore Windows version, architecture, DLL overrides, "
-            "environment, runner, renderer, audio and a verb set. Clone managed "
-            "prefixes without touching Lutris-owned prefixes."
-        ),
-    },
     "health": {
         "plan": "Tier 2 item 6",
         "title": "Prefix health dashboard",
@@ -256,6 +247,17 @@ class App:
         )
         dialog.run()
         dialog.destroy()
+
+    def confirm_action(self, title: str, text: str) -> bool:
+        """Ask before running a user-visible action (not a config write)."""
+        dialog = self.Gtk.MessageDialog(
+            transient_for=self.window, flags=0,
+            message_type=self.Gtk.MessageType.QUESTION,
+            buttons=self.Gtk.ButtonsType.OK_CANCEL, text=f"{title}\n\n{text}",
+        )
+        result = dialog.run()
+        dialog.destroy()
+        return result == self.Gtk.ResponseType.OK
 
     def confirm_changes(self, preview: str) -> bool:
         """Show a scrollable diff and ask before writing external config."""
@@ -1033,8 +1035,8 @@ class App:
             ("Repair", self.on_prefix_tool("repair")),
         ):
             toolbar.pack_start(self.button(label, callback), False, False, 0)
-        toolbar.pack_start(self.planned_button("Run EXE", "run_exe"), False, False, 0)
-        toolbar.pack_start(self.planned_button("Shortcut", "run_exe"), False, False, 0)
+        toolbar.pack_start(self.button("Run EXE", self.on_prefix_run_exe), False, False, 0)
+        toolbar.pack_start(self.button("Shortcut", self.on_prefix_shortcut), False, False, 0)
         page.pack_start(toolbar, False, False, 0)
         page.pack_start(scrolled, True, True, 0)
 
@@ -1079,24 +1081,53 @@ class App:
 
     def _build_prefix_templates_panel(self) -> Any:
         Gtk = self.Gtk
-        box = self._planned_panel(
-            "templates",
-            [
-                ("Save template", "templates"), ("Apply template", "templates"),
-                ("Clone prefix", "templates"), ("Delete template", "templates"),
-            ],
-        )
-        self.template_store, template_view = self.make_tree(
-            ["Saved verb set", "Verbs"], [str, str],
-        )
-        scrolled = Gtk.ScrolledWindow()
-        scrolled.add(template_view)
-        scrolled.set_min_content_height(140)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+        heading = Gtk.Label(label="<b>Prefix templates and clone</b>", xalign=0.0)
+        heading.set_use_markup(True)
+        box.pack_start(heading, False, False, 0)
         box.pack_start(
-            Gtk.Label(label="Saved verb sets (seed data for future templates)", xalign=0.0),
+            Gtk.Label(
+                label="Templates store EloWineTool-managed prefix settings. "
+                "Lutris/Steam-owned prefixes are never cloned or modified.",
+                xalign=0.0,
+            ),
             False, False, 0,
         )
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, callback in (
+            ("Save from prefix", self.on_template_save),
+            ("Apply to prefix", self.on_template_apply),
+            ("Clone prefix", self.on_template_clone),
+            ("Delete template", self.on_template_delete),
+        ):
+            toolbar.pack_start(self.button(label, callback), False, False, 0)
+        box.pack_start(toolbar, False, False, 0)
+
+        self.template_store, template_view = self.make_tree(
+            ["ID", "Name", "Arch", "Runner", "Verbs"], [str, str, str, str, str],
+        )
+        template_view.get_column(0).set_visible(False)
+        self.template_view = template_view
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(template_view)
+        scrolled.set_min_content_height(150)
         box.pack_start(scrolled, True, True, 0)
+
+        box.pack_start(
+            Gtk.Label(
+                label="Saved verb sets (attach one when saving a template)",
+                xalign=0.0,
+            ),
+            False, False, 0,
+        )
+        self.template_seed_store, seed_view = self.make_tree(
+            ["Saved verb set", "Verbs"], [str, str],
+        )
+        seed_scrolled = Gtk.ScrolledWindow()
+        seed_scrolled.add(seed_view)
+        seed_scrolled.set_min_content_height(80)
+        box.pack_start(seed_scrolled, True, True, 0)
         return box
 
     def refresh_prefixes(self) -> None:
@@ -1108,14 +1139,221 @@ class App:
                 prefix["path"],
             ])
         self.template_store.clear()
+        for item in self.ctx.store.templates().values():
+            self.template_store.append([
+                item["id"], item["name"], item.get("arch", ""),
+                item.get("runner_id") or "-",
+                " ".join(template_verbs(self.ctx.store, item)) or "-",
+            ])
+        self.template_seed_store.clear()
         for item in self.ctx.store.verb_sets().values():
-            self.template_store.append([item["name"], " ".join(item["verbs"])])
+            self.template_seed_store.append([item["name"], " ".join(item["verbs"])])
 
     def _selected_prefix(self) -> dict[str, Any] | None:
         row = self.selected(self.prefixes_view)
         if not row:
             return None
         return next((p for p in self.ctx.store.prefixes().values() if p["name"] == row[0] and p["path"] == row[3]), None)
+
+    def _selected_template(self) -> dict[str, Any] | None:
+        row = self.selected(self.template_view)
+        if not row or not row[0]:
+            return None
+        return self.ctx.store.get_template(row[0])
+
+    def on_template_save(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
+            return
+        Gtk = self.Gtk
+        dialog = Gtk.Dialog(
+            title=f"Save template from {prefix['name']}", transient_for=self.window, modal=True,
+        )
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+        )
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
+        dialog.get_content_area().add(grid)
+        name = Gtk.Entry(text=f"{prefix['name']} template")
+        saved = [("", "(none)")] + [
+            (set_id, item["name"]) for set_id, item in self.ctx.store.verb_sets().items()
+        ]
+        verb_set = self.choice_combo(saved)
+        verbs = Gtk.Entry()
+        verbs.set_placeholder_text("Extra verbs (space separated)")
+        notes = Gtk.Entry()
+        for index, (label, widget) in enumerate((
+            ("Name", name), ("Verb set", verb_set), ("Extra verbs", verbs), ("Notes", notes),
+        )):
+            grid.attach(Gtk.Label(label=label, xalign=1.0), 0, index, 1, 1)
+            grid.attach(widget, 1, index, 1, 1)
+        dialog.show_all()
+        result = dialog.run()
+        values = (
+            name.get_text().strip(), verb_set.get_active_id(),
+            verbs.get_text(), notes.get_text(),
+        )
+        dialog.destroy()
+        if result != Gtk.ResponseType.OK:
+            return
+        try:
+            record = template_from_prefix(
+                self.ctx.store, values[0], prefix,
+                values[2].split(), values[1], values[3],
+            )
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self.refresh_prefixes()
+        self.log(f"Saved template {record['name']} ({record['id']})")
+
+    def on_template_apply(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        template = self._selected_template()
+        if not prefix or not template:
+            self.show_error("Select a prefix on the Prefixes page and a template first")
+            return
+        verbs = template_verbs(self.ctx.store, template)
+        tool = self.ctx.tools.get("winetricks") or "winetricks"
+        preview = describe_template_apply(prefix, template, verbs, tool)
+        message = (
+            preview
+            + "\n\nPrefix settings will be updated. Winetricks verbs are listed "
+            "above but are NOT installed by this action."
+        )
+        if not self.confirm_action(f"Apply template {template['name']}", message):
+            self.log("Template apply cancelled")
+            return
+        try:
+            result = apply_template(self.ctx.store, prefix["id"], template["id"])
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self.refresh_prefixes()
+        self.log(f"Applied template {template['name']} to {prefix['name']}")
+        if result["verbs"]:
+            self.log(
+                "Pending winetricks verbs: " + " ".join(result["verbs"])
+                + " (use the Verb browser to install them)"
+            )
+
+    def on_template_clone(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
+            return
+        name = self._ask_text("Clone prefix", "New prefix name", f"{prefix['name']} copy")
+        if not name:
+            return
+        detail = (
+            f"Source: {prefix['name']} ({prefix['path']})\n"
+            f"New: {name}\n\nOnly metadata is copied; no prefix files are duplicated."
+        )
+        if not self.confirm_action("Clone prefix", detail):
+            return
+        try:
+            clone = clone_prefix(self.ctx.store, prefix["id"], name, self.ctx.settings)
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self.refresh_prefixes()
+        self.log(f"Cloned {prefix['name']} into {clone['name']} at {clone['path']}")
+
+    def on_template_delete(self, _widget: Any = None) -> None:
+        template = self._selected_template()
+        if not template:
+            return
+        dialog = self.Gtk.MessageDialog(
+            transient_for=self.window, flags=0, message_type=self.Gtk.MessageType.QUESTION,
+            buttons=self.Gtk.ButtonsType.YES_NO,
+            text=f"Delete template {template['name']}?",
+        )
+        response = dialog.run()
+        dialog.destroy()
+        if response != self.Gtk.ResponseType.YES:
+            return
+        self.ctx.store.remove_template(template["id"])
+        self.refresh_prefixes()
+        self.log(f"Deleted template {template['name']}")
+
+    def _prefix_run_dialog(self, title: str, shortcut: bool) -> tuple[Any, str, str, str, str] | None:
+        Gtk = self.Gtk
+        dialog = Gtk.Dialog(title=title, transient_for=self.window, modal=True)
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+        )
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
+        dialog.get_content_area().add(grid)
+        name = Gtk.Entry()
+        file_button = Gtk.FileChooserButton(
+            title="Select executable", action=Gtk.FileChooserAction.OPEN,
+        )
+        args = Gtk.Entry()
+        args.set_placeholder_text("Arguments (optional)")
+        runner = self.choice_combo(self.runner_options(PREFIX_TYPES))
+        rows = [("Executable", file_button), ("Arguments", args), ("Runner", runner)]
+        if shortcut:
+            rows.insert(0, ("Name", name))
+        for index, (label, widget) in enumerate(rows):
+            grid.attach(Gtk.Label(label=label, xalign=1.0), 0, index, 1, 1)
+            grid.attach(widget, 1, index, 1, 1)
+        dialog.show_all()
+        result = dialog.run()
+        values = (
+            name.get_text().strip() if shortcut else "",
+            file_button.get_filename() or "", args.get_text(), runner.get_active_id() or "",
+        )
+        dialog.destroy()
+        return values if result == Gtk.ResponseType.OK else None
+
+    def on_prefix_run_exe(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
+            return
+        values = self._prefix_run_dialog(f"Run EXE in {prefix['name']}", shortcut=False)
+        if not values or not values[1]:
+            return
+        runner = next((r for r in self.ctx.runners if r.id == values[3]), None)
+        if not runner:
+            self.show_error("Choose an installed Wine or Proton runner")
+            return
+        try:
+            preview = describe_run(
+                values[1], values[2], runner, prefix, self.ctx.settings, self.ctx.tools,
+            )
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        if not self.confirm_action("Run executable", preview):
+            self.log("EXE run cancelled")
+            return
+
+        def task() -> None:
+            proc = run_exe(
+                values[1], values[2], runner, prefix,
+                self.ctx.settings, self.ctx.paths, self.ctx.tools,
+                wait=True, log_callback=self.log,
+            )
+            self.log(f"EXE exited with status {getattr(proc, 'returncode', '-')}")
+
+        self.async_task(task)
+
+    def on_prefix_shortcut(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
+            return
+        values = self._prefix_run_dialog(f"Create shortcut in {prefix['name']}", shortcut=True)
+        if not values or not values[1]:
+            return
+        try:
+            path = create_shortcut(
+                values[0], values[1], values[2], prefix, values[3] or None, self.ctx.paths,
+            )
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self.log(f"Created prefix shortcut: {path}")
 
     def on_create_prefix(self, _widget: Any = None) -> None:
         Gtk = self.Gtk

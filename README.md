@@ -165,6 +165,8 @@ ewt --json games list
 | Runners | `ewt runners list`, `ewt runners list --installed-only`, `ewt runners list --uninstalled`, `ewt runners info proton-experimental`, `ewt runners refresh`, `ewt runners tools`, `ewt runners enable <id>`, `ewt runners disable <id>` |
 | Prefixes | `ewt prefixes list`, `ewt prefixes create "Test prefix" --runner wine-system --arch win64`, `ewt prefixes config <id>`, `ewt prefixes config <id> windows_version=win10 dxvk=true`, `ewt prefixes winecfg <id>`, `ewt prefixes regedit <id>`, `ewt prefixes repair <id>`, `ewt prefixes delete <id>` |
 | Winetricks | `ewt verbs list --search d3dx9`, `ewt verbs save "DX 9" d3dx9 dxvk`, `ewt verbs sets`, `ewt verbs apply <prefix-id> --set <set-id> --dry-run`, `ewt prefixes winetricks <prefix-id> vcrun2022 --dry-run` |
+| Templates | `ewt templates list`, `ewt templates save "My profile" --from <prefix-id> --set <set-id>`, `ewt templates info <id>`, `ewt templates apply <prefix-id> <template-id> --dry-run`, `ewt templates clone <prefix-id> "Copy" --dry-run`, `ewt templates remove <id>` |
+| Prefix EXE | `ewt prefixes run <prefix-id> /path/game.exe --args=--windowed --dry-run`, `ewt prefixes run <prefix-id> /path/game.exe --no-wait`, `ewt prefixes shortcut <prefix-id> /path/game.exe --name "My Game"` |
 | Games | `ewt games list`, `ewt games add "My Game" --exe /path/game.exe --runner wine-system`, `ewt games edit <id> args=-windowed`, `ewt games info <id>`, `ewt games remove <id>` |
 | Import/scan | `ewt games import-steam`, `ewt games import-launchers`, `ewt games import-minecraft`, `ewt games import-roms ~/ROMs`, `ewt games import-apks ~/Downloads`, `ewt games scan ~/Games/Wine` |
 | Launch | `ewt games launch <id> --dry-run`, `ewt games launch <id>`, `ewt games launch <id> --no-wait`, `ewt games desktop <id>` |
@@ -187,7 +189,7 @@ External config writes to Steam and Lutris always show a unified diff first. In 
 - **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. The edit dialog has a **Gamescope** selector on the main form and **More per-game settings** for prefix, Steam handoff, launch command, wrapper overrides, environment variables, platform IDs, cover, source and notes.
 - **Launchers** — inventory of launcher apps/storefront clients with metadata import.
 - **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters.
-- **Prefixes** — a **Prefixes** page with prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser** and Wine/Proton tools. Reserved sub-tabs: **Templates**, **Health**, **Programs**, **Drives** and **Backup**.
+- **Prefixes** — a **Prefixes** page with prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser**, **Run EXE** and **Shortcut** for managed prefixes, plus a **Templates** sub-tab for saving/applying prefix profiles and cloning managed prefixes. Reserved sub-tabs: **Health**, **Programs**, **Drives** and **Backup**.
 - **Config** — a **Lutris** page (game config inspector/editor), a **Launchers** page (read-only Bottles/Heroic/itch/Lutris config views) and a reserved **Profiles** page.
 - **Fixes** — curated fix recipes and application history.
 - **Settings** — all import actions, paths, wrapper preferences, **Edit Steam options**, **Sync Steam launch options** and **Update from GitHub**.
@@ -196,12 +198,10 @@ Steam must be fully exited before editing or syncing Launch Options; otherwise S
 
 ### Reserved GUI slots
 
-The layout deliberately leaves labelled, inert slots for the local feature roadmap, so planned features get a stable home without another redesign. Disabled buttons explain the plan item in their tooltip; nothing is installed, downloaded or written by these placeholders.
+The layout deliberately leaves labelled, inert slots for the local feature roadmap, so planned features get a stable home without another redesign. Disabled buttons explain the plan item in their tooltip; nothing is installed, downloaded or written by these placeholders. Tier 1 items 2 and 5 are now implemented above and no longer have reserved slots.
 
 | Slot | Location | Planned feature |
 | --- | --- | --- |
-| Run EXE / Shortcut | Prefixes toolbar | Run an arbitrary EXE in a prefix or create its shortcut (Tier 1 item 5) |
-| Templates | Prefixes sub-tab | Prefix templates and clone; saved verb sets are shown as seed data (Tier 1 item 2) |
 | Health | Prefixes sub-tab | Prefix health dashboard (Tier 2 item 6) |
 | Programs | Prefixes sub-tab | Installed-programs inventory (Tier 2 item 8) |
 | Drives | Prefixes sub-tab | Drive-letter mapping manager (Tier 2 item 9) |
@@ -211,6 +211,12 @@ The layout deliberately leaves labelled, inert slots for the local feature roadm
 | Controller handoff | Game edit dialog | Controller profile notes for Steam Input/Gamescope (Tier 3 item 14) |
 
 Scope-expanding plan items (Lutris install scripts, PlayOnLinux online installers and runner downloaders) deliberately have no GUI slot; they still need an explicit scope decision before any interface is built.
+
+### Prefix templates and arbitrary EXEs
+
+Prefix templates capture architecture, runner, and the same config fields as **Configure**, with an optional saved verb set. Applying a template updates only those metadata fields; pending winetricks verbs are listed but never installed by that action — use the Verb browser to install them with its existing dry-run/confirm flow. Cloning creates a fresh metadata record whose prefix directory is created on first use; no prefix files are copied. Both operations refuse Steam- and Lutris-owned prefixes.
+
+**Run EXE** and **Shortcut** in the Prefixes toolbar work only on EloWineTool-managed prefixes with a Wine or Proton runner. Running an EXE shows the exact command before asking for confirmation and logs output like a normal game launch. Shortcuts call `ewt prefixes run` so they inherit the same prefix, runner, and environment. Use `--args=--flag` on the CLI when arguments start with a dash.
 
 In the game edit dialog, wrapper selectors use **Use global setting**, **Always on** and **Never**. **Use global setting** removes that game's override; **Always on** forces Gamescope even on a handoff. Steam games still need EloWineTool's Gamescope prefix in Steam's own Launch Options, because Steam launches its own process.
 
