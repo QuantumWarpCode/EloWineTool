@@ -1,0 +1,1852 @@
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from elowinetool.catalog import MISSING_BINARY, filter_runners, load_catalog, merge_catalog  # noqa: E402
+from elowinetool.covers import (  # noqa: E402
+    _apk_splash_cover,
+    _minecraft_cover_url,
+    clear_cover_caches,
+    cover_path,
+    ensure_cover,
+    ensure_covers,
+)
+from elowinetool.discovery import CORE_NAMES, Discovery  # noqa: E402
+from elowinetool.fixes import apply_fix, generate_recipe, revert_fix  # noqa: E402
+from elowinetool.games import (  # noqa: E402
+    find_native_executable,
+    import_roms,
+    import_steam,
+    make_game,
+)
+try:  # PyGObject is GUI-only; the CLI test suite must run without it.
+    from elowinetool.gui import game_row  # noqa: E402
+except ImportError as exc:  # pragma: no cover - depends on the host
+    game_row = None  # type: ignore[assignment]
+    GUI_IMPORT_ERROR = str(exc)
+else:
+    GUI_IMPORT_ERROR = ""
+from elowinetool.launcher import (  # noqa: E402
+    build_game_command,
+    expected_steam_launch_options,
+    runner_env,
+)
+from elowinetool.launchers import _lutris_records, clear_launcher_caches, detect_launchers, import_launchers  # noqa: E402
+from elowinetool.minecraft import detect_minecraft, import_minecraft  # noqa: E402
+from elowinetool.models import EMULATOR_TYPES, PREFIX_TYPES, STEAM_TOOL_TYPES, WINE_TYPES, FixRecipe, Runner  # noqa: E402
+from elowinetool.paths import Paths  # noqa: E402
+from elowinetool.prefixes import create_prefix, prefix_paths  # noqa: E402
+from elowinetool.settings import Settings  # noqa: E402
+from elowinetool.store import Store  # noqa: E402
+from elowinetool.utils import (  # noqa: E402
+    EWTError,
+    apk_package_id,
+    format_table,
+    parse_vdf,
+    read_json,
+    set_steam_launch_options,
+    slugify,
+    steam_launch_options,
+)
+
+
+class TestUtils(unittest.TestCase):
+    def test_slugify(self):
+        self.assertEqual(slugify("Proton - Experimental!"), "proton-experimental")
+        self.assertEqual(slugify("E'lo Fix"), "elo-fix")
+
+    def test_table(self):
+        table = format_table(["A", "BB"], [["1", "2"]])
+        self.assertIn("A", table)
+        self.assertIn("-  --", table)
+
+    def test_vdf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "test.vdf"
+            file.write_text('"root" { "0" { "appid" "123" "name" "Game" } }', encoding="utf-8")
+            data = parse_vdf(file)
+            self.assertEqual(data["root"]["0"]["appid"], "123")
+            self.assertEqual(data["root"]["0"]["name"], "Game")
+
+    def test_steam_launch_options_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "steam"
+            config = root / "userdata/123/config/localconfig.vdf"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                '"UserLocalConfigStore"\n'
+                '{\n'
+                '\t"221640"\t\t"not-a-block"\n'
+                '\t"Software"\n'
+                '\t{\n'
+                '\t\t"Valve"\n'
+                '\t\t{\n'
+                '\t\t\t"Steam"\n'
+                '\t\t\t{\n'
+                '\t\t\t\t"apps"\n'
+                '\t\t\t\t{\n'
+                '\t\t\t\t\t"221640"\n'
+                '\t\t\t\t\t{\n'
+                '\t\t\t\t\t\t"LastPlayed" "1"\n'
+                '\t\t\t\t\t}\n'
+                '\t\t\t\t}\n'
+                '\t\t\t}\n'
+                '\t\t}\n'
+                '\t}\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(steam_launch_options([root]), {})
+            updated = set_steam_launch_options(
+                "221640", "gamescope --display-index 0 -f -- %command%", [root]
+            )
+            self.assertEqual(updated, [config])
+            self.assertEqual(
+                steam_launch_options([root])["221640"],
+                "gamescope --display-index 0 -f -- %command%",
+            )
+            self.assertIn('"LastPlayed" "1"', config.read_text(encoding="utf-8"))
+            set_steam_launch_options("221640", "-windowed", [root])
+            self.assertEqual(steam_launch_options([root])["221640"], "-windowed")
+
+    def test_steam_config_write_is_atomic_and_preserves_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "steam"
+            config = root / "userdata/123/config/localconfig.vdf"
+            config.parent.mkdir(parents=True)
+            config.write_text(
+                '"UserLocalConfigStore"\n{\n\t"apps"\n\t{\n\t\t"221640"\n'
+                '\t\t{\n\t\t\t"LastPlayed" "1"\n\t\t}\n\t}\n}\n',
+                encoding="utf-8",
+            )
+            config.chmod(0o600)
+            self.assertEqual(set_steam_launch_options("221640", "-windowed", [root]), [config])
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(config.parent.glob(".localconfig.vdf.*")), [])
+
+    def test_single_line_vdf_app_block_is_not_modified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "steam"
+            config = root / "userdata/123/config/localconfig.vdf"
+            config.parent.mkdir(parents=True)
+            original = '"UserLocalConfigStore" { "apps" { "221640" { "LastPlayed" "1" } } }\n'
+            config.write_text(original, encoding="utf-8")
+            self.assertEqual(set_steam_launch_options("221640", "-windowed", [root]), [])
+            self.assertEqual(config.read_text(encoding="utf-8"), original)
+
+
+class TestPathsMigration(unittest.TestCase):
+    def test_legacy_xdg_directories_are_migrated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_config = root / "config/elowiinetool"
+            old_config.mkdir(parents=True)
+            (old_config / "settings.json").write_text("{}", encoding="utf-8")
+            old_data = root / "data/elowiinetool"
+            old_data.mkdir(parents=True)
+            (old_data / "state.json").write_text("{}", encoding="utf-8")
+
+            with patch.dict(os.environ, {
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "XDG_DATA_HOME": str(root / "data"),
+            }):
+                paths = Paths.discover()
+
+            self.assertEqual(paths.config, root / "config/elowinetool")
+            self.assertEqual(paths.data, root / "data/elowinetool")
+            self.assertTrue((paths.config / "settings.json").is_file())
+            self.assertTrue((paths.data / "state.json").is_file())
+            self.assertFalse(old_config.exists())
+            self.assertFalse(old_data.exists())
+
+
+class TestCovers(unittest.TestCase):
+    def test_steam_local_library_cache_cover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cache = home / ".local/share/Steam/appcache/librarycache"
+            cache.mkdir(parents=True)
+            image = cache / "221640_library_600x900.jpg"
+            image.write_bytes(b"\xff\xd8fake")
+            game = {
+                "id": "super-hexagon", "name": "Super Hexagon",
+                "source": "steam", "steam_appid": "221640",
+            }
+            with patch.dict(os.environ, {"HOME": str(home)}):
+                found = cover_path(game, Paths(home / "config", home / "data"))
+            self.assertEqual(found, image)
+
+    def test_lutris_packart_matches_game_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            art = home / ".cache/lutris/ea_app/packArt/need-for-speed-unbound.jpg"
+            art.parent.mkdir(parents=True)
+            art.write_bytes(b"\xff\xd8fake")
+            game = {
+                "id": "need-for-speed-unbound", "name": "Need for Speed Unbound",
+                "source": "lutris",
+            }
+            with patch.dict(os.environ, {"HOME": str(home)}):
+                found = cover_path(game, Paths(home / "config", home / "data"))
+            self.assertEqual(found, art)
+
+    def test_ensure_cover_downloads_and_caches_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            paths = Paths(home / "config", home / "data")
+            game = {
+                "id": "super-hexagon", "name": "Super Hexagon",
+                "source": "steam", "steam_appid": "221640",
+            }
+
+            def fake_download(_url: str, destination: Path) -> bool:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b"\xff\xd8fake")
+                return True
+
+            with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                "elowinetool.covers._download", side_effect=fake_download
+            ) as download:
+                first = ensure_cover(game, paths)
+                second = ensure_cover(game, paths)
+            expected = paths.data / "covers" / "super-hexagon.jpg"
+            self.assertEqual(first, expected)
+            self.assertEqual(second, expected)
+            self.assertEqual(download.call_count, 1)
+            self.assertEqual(expected.read_bytes(), b"\xff\xd8fake")
+
+    def test_ensure_cover_remembers_failed_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            paths = Paths(home / "config", home / "data")
+            game = {
+                "id": "super-hexagon", "name": "Super Hexagon",
+                "source": "steam", "steam_appid": "221640",
+            }
+            with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                "elowinetool.covers._download", return_value=False
+            ) as download:
+                self.assertIsNone(ensure_cover(game, paths))
+                self.assertIsNone(ensure_cover(game, paths))
+            self.assertEqual(download.call_count, 2)  # cover art, then header fallback
+            self.assertTrue((paths.data / "covers" / "super-hexagon.missing").is_file())
+
+    def test_minecraft_cover_url_mapping(self):
+        self.assertEqual(
+            _minecraft_cover_url({"source": "minecraft", "name": "Minecraft Bedrock 1.26"}),
+            "https://cdn.thegamesdb.net/images/original/boxart/front/50424-1.jpg",
+        )
+        self.assertEqual(
+            _minecraft_cover_url({"source": "minecraft", "name": "Minecraft Java 26.4-pre-1"}),
+            "https://cdn.thegamesdb.net/images/original/boxart/front/320-1.jpg",
+        )
+        self.assertIsNone(_minecraft_cover_url({"source": "steam", "name": "Minecraft"}))
+
+    def test_ensure_cover_downloads_minecraft_boxart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            paths = Paths(home / "config", home / "data")
+            game = {
+                "id": "minecraft-java-26-3", "name": "Minecraft Java 26.3",
+                "source": "minecraft",
+            }
+
+            def fake_download(url: str, destination: Path) -> bool:
+                self.assertEqual(
+                    url, "https://cdn.thegamesdb.net/images/original/boxart/front/320-1.jpg"
+                )
+                destination.write_bytes(b"\xff\xd8fake")
+                return True
+
+            with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                "elowinetool.covers._download", side_effect=fake_download
+            ) as download:
+                found = ensure_cover(game, paths)
+            self.assertEqual(found, paths.data / "covers" / "minecraft-java-26-3.jpg")
+            self.assertEqual(download.call_count, 1)
+
+    def test_apk_splash_cover_is_extracted_and_cached(self):
+        def png(width: int, height: int, color: int) -> bytes:
+            import gi
+
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import GdkPixbuf
+
+            pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, width, height)
+            pixbuf.fill(color)
+            ok, data = pixbuf.save_to_bufferv("png", [], [])
+            self.assertTrue(ok)
+            return bytes(data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            paths = Paths(home / "config", home / "data")
+            apk = home / "Euclidea.apk"
+            with zipfile.ZipFile(apk, "w") as archive:
+                archive.writestr(
+                    "res/drawable-xxhdpi-v4/splash_bg.png", png(200, 300, 0xFF0000FF)
+                )
+                archive.writestr(
+                    "res/drawable-xxhdpi-v4/splash_logo.png", png(100, 50, 0xFF00FF00)
+                )
+            game = {"id": "euclidea", "name": "Euclidea", "apk": str(apk)}
+            destination = paths.data / "covers" / "euclidea.png"
+            self.assertEqual(_apk_splash_cover(game, destination), destination)
+            self.assertTrue(destination.read_bytes().startswith(b"\x89PNG"))
+
+            with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                "elowinetool.covers._download", side_effect=AssertionError("no network")
+            ):
+                self.assertEqual(ensure_cover(game, paths), destination)
+
+    def test_ensure_covers_maps_every_game_to_its_cover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            paths = Paths(home / "config", home / "data")
+            games = [{"id": "one", "name": "One"}, {"id": "two", "name": "Two"}]
+
+            def fake_cover(game, target):
+                destination = target.data / "covers" / f"{game['id']}.jpg"
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b"\xff\xd8fake")
+                return destination
+
+            clear_cover_caches()
+            try:
+                with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                    "elowinetool.covers.ensure_cover", side_effect=fake_cover
+                ) as resolve:
+                    results = ensure_covers(games, paths)
+            finally:
+                clear_cover_caches()
+            self.assertEqual(resolve.call_count, 2)
+            self.assertEqual(results["one"], paths.data / "covers/one.jpg")
+            self.assertEqual(results["two"], paths.data / "covers/two.jpg")
+
+    def test_apk_cover_failure_is_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            paths = Paths(home / "config", home / "data")
+            game = {"id": "missing-apk", "name": "Missing", "apk": str(home / "Missing.apk")}
+            with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                "elowinetool.covers._apk_splash_cover", return_value=None
+            ) as extract:
+                self.assertIsNone(ensure_cover(game, paths))
+                self.assertIsNone(ensure_cover(game, paths))
+            self.assertEqual(extract.call_count, 1)
+            self.assertTrue((paths.data / "covers/missing-apk.apk-missing").is_file())
+
+
+class TestFixGeneration(unittest.TestCase):
+    def test_dll_recipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "DSOAL"
+            folder.mkdir()
+            (folder / "dsound.dll").write_bytes(b"dll")
+            (folder / "alsoft.ini").write_bytes(b"[general]\n")
+            (folder / "readme.txt").write_text("DSOAL - 3D sound\nFor Fallout NV", encoding="utf-8")
+            recipe = generate_recipe(folder)
+            self.assertEqual(recipe.kind, "dll")
+            self.assertTrue(recipe.enabled)
+            self.assertEqual(recipe.target, "game")
+            self.assertEqual(len(recipe.actions), 2)
+            self.assertTrue(any(a["destination"].endswith("dsound.dll") for a in recipe.actions))
+
+    def test_installer_needs_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "XNA Installer"
+            folder.mkdir()
+            (folder / "XNAGS40_setup.exe").write_bytes(b"exe")
+            recipe = generate_recipe(folder)
+            self.assertEqual(recipe.kind, "installer")
+            self.assertFalse(recipe.enabled)
+            self.assertFalse(recipe.reviewed)
+            self.assertEqual(recipe.actions[0]["type"], "install")
+
+    def test_batch_and_reg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "Tweak"
+            folder.mkdir()
+            (folder / "install.bat").write_text("echo hi", encoding="utf-8")
+            (folder / "tweak.reg").write_text("Windows Registry Editor Version 5.00", encoding="utf-8")
+            recipe = generate_recipe(folder)
+            types = {a["type"] for a in recipe.actions}
+            self.assertEqual(types, {"batch", "reg"})
+            self.assertFalse(recipe.enabled)
+
+
+class TestFixSafety(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.paths = Paths(self.root / "config", self.root / "data")
+        self.settings = Settings(self.paths)
+        self.store = Store(self.paths)
+        self.runner = Runner(id="wine-test", name="Wine", type="wine", binary=Path("/usr/bin/wine"))
+        self.prefix_dir = self.root / "prefix"
+        self.prefix_dir.mkdir()
+        self.prefix = {
+            "id": "prefix", "name": "Prefix", "path": str(self.prefix_dir), "arch": "win64",
+        }
+        self.fix_source = self.root / "fixes"
+        self.fix_source.mkdir()
+        (self.fix_source / "dsound.dll").write_bytes(b"new-dll")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _recipe(self, destination: str) -> FixRecipe:
+        return FixRecipe(
+            id="safe-copy", name="Safe copy", source=str(self.fix_source),
+            actions=[{"type": "copy", "source": "dsound.dll", "destination": destination}],
+        )
+
+    def test_copy_fix_records_backup_and_revert_restores_it(self):
+        destination = self.prefix_dir / "dsound.dll"
+        destination.write_bytes(b"original-dll")
+        record = apply_fix(
+            self._recipe(str(destination)), None, self.prefix, self.runner,
+            self.settings, self.paths, self.store, {}, log=lambda _: None,
+        )
+        self.assertTrue(record["complete"])
+        self.assertEqual(destination.read_bytes(), b"new-dll")
+        self.assertEqual(len(record["backups"]), 1)
+
+        destination.write_bytes(b"changed-dll")
+        revert_fix(0, self.store, log=lambda _: None)
+        self.assertEqual(destination.read_bytes(), b"original-dll")
+        self.assertEqual(self.store.applications(), [])
+
+    def test_unresolved_placeholder_marks_partial_application(self):
+        with self.assertRaisesRegex(EWTError, "Unresolved fix placeholder"):
+            apply_fix(
+                self._recipe("{unknown}/dsound.dll"), None, self.prefix, self.runner,
+                self.settings, self.paths, self.store, {}, log=lambda _: None,
+            )
+        applications = self.store.applications()
+        self.assertEqual(len(applications), 1)
+        self.assertTrue(applications[0]["incomplete"])
+        self.assertNotIn("complete", applications[0])
+
+
+class TestLauncher(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.paths = Paths(self.root / "config", self.root / "data")
+        self.settings = Settings(self.paths)
+        self.wine = Runner(id="wine-test", name="Wine", type="wine", binary=Path("/usr/bin/wine"))
+        self.proton = Runner(
+            id="proton-test", name="Proton", type="proton", binary=Path("/proton/proton"),
+            directory=Path("/proton"),
+        )
+        self.retro = Runner(
+            id="retroarch-test", name="RetroArch", type="retroarch", binary=Path("/usr/bin/retroarch"),
+            cores=[{"id": "mesen", "name": "Mesen", "system": "NES", "path": "/usr/lib/libretro/mesen_libretro.so"}],
+        )
+        self.steam = Runner(id="steam-client", name="Steam client", type="steam", binary=Path("/usr/bin/steam"))
+        self.native = Runner(id="native-linux", name="Native Linux", type="native", binary=Path("/usr/bin/env"))
+        self.lepton = Runner(
+            id="lepton-test", name="Lepton", type="lepton", binary=Path("/lepton/lepton"),
+            directory=Path("/lepton"),
+        )
+        self.waydroid = Runner(
+            id="waydroid-test", name="Waydroid", type="waydroid", binary=Path("/usr/bin/waydroid"),
+        )
+        self.exe = self.root / "Game.exe"
+        self.exe.write_bytes(b"exe")
+        self.tools = {"retroarch": "/usr/bin/retroarch"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_wine_command(self):
+        game = {"name": "Game", "exe": str(self.exe), "args": "-windowed", "env": {}}
+        argv, env, cwd = build_game_command(game, self.wine, None, self.settings, self.tools)
+        self.assertEqual(argv[:2], ["/usr/bin/wine", str(self.exe)])
+        self.assertEqual(argv[2:], ["-windowed"])
+        self.assertEqual(env["WINEDEBUG"], "-all")
+        self.assertEqual(cwd, str(self.exe.parent))
+
+    def test_proton_command_and_env(self):
+        game = {"name": "Game", "exe": str(self.exe), "args": "", "steam_appid": "123", "env": {}}
+        prefix = {"id": "p", "name": "p", "path": str(self.root / "prefix"), "arch": "win64"}
+        argv, env, _ = build_game_command(game, self.proton, prefix, self.settings, self.tools)
+        self.assertEqual(argv, ["/proton/proton", "run", str(self.exe)])
+        self.assertEqual(env["STEAM_COMPAT_DATA_PATH"], prefix["path"])
+        self.assertEqual(env["STEAM_COMPAT_APP_ID"], "123")
+        self.assertIn("STEAM_COMPAT_INSTALL_PATH", env)
+
+    def test_retroarch_command(self):
+        game = {"name": "Game", "rom": str(self.exe), "core_id": "mesen", "args": "", "env": {}}
+        argv, _, _ = build_game_command(game, self.retro, None, self.settings, self.tools)
+        self.assertEqual(argv, ["/usr/bin/retroarch", "-L", "/usr/lib/libretro/mesen_libretro.so", str(self.exe)])
+
+    def test_steam_command(self):
+        game = {"name": "Super Hexagon", "steam_appid": "221640", "env": {}}
+        argv, env, _ = build_game_command(game, self.steam, None, self.settings, self.tools)
+        self.assertEqual(argv, ["/usr/bin/steam", "steam://rungameid/221640"])
+        self.assertNotIn("WINEDEBUG", env)
+
+    def test_steam_command_forwards_game_args(self):
+        game = {"name": "Super Hexagon", "steam_appid": "221640", "args": '-windowed --foo "bar baz"', "env": {}}
+        argv, _, _ = build_game_command(game, self.steam, None, self.settings, self.tools)
+        self.assertEqual(argv, ["/usr/bin/steam", "-applaunch", "221640", "-windowed", "--foo", "bar baz"])
+
+    def test_launch_via_steam_keeps_steam_handoff_with_proton_metadata(self):
+        game = {
+            "name": "Yume Nikki", "steam_appid": "650700", "exe": str(self.exe),
+            "args": "--windowed", "env": {}, "launch_via_steam": True,
+        }
+        prefix = {"id": "yume", "name": "yume", "path": str(self.root / "compatdata/650700")}
+        tools = {**self.tools, "steam": "/usr/bin/steam"}
+        argv, _, _ = build_game_command(game, self.proton, prefix, self.settings, tools)
+        self.assertEqual(
+            argv, ["/usr/bin/steam", "-applaunch", "650700", "--windowed"]
+        )
+
+    def test_lepton_command_and_env(self):
+        apk = self.root / "Euclidea.apk"
+        apk.write_bytes(b"apk")
+        game = {"name": "Euclidea", "apk": str(apk), "env": {}}
+        prefix = {"id": "p", "name": "p", "path": str(self.root / "prefix")}
+        with patch("elowinetool.launcher.os.uname", return_value=SimpleNamespace(machine="aarch64")):
+            argv, env, cwd = build_game_command(game, self.lepton, prefix, self.settings, self.tools)
+        self.assertEqual(argv, ["/lepton/lepton", "start", "euclidea"])
+        self.assertEqual(env["APP_PATH"], str(apk))
+        self.assertEqual(env["STEAM_COMPAT_INSTALL_PATH"], str(self.root))
+        self.assertEqual(env["LEPTON_CONTEXT"], "euclidea")
+        self.assertEqual(env["IS_PARENT"], "true")
+        self.assertEqual("QEMU_LD_PREFIX" in env, False)
+        self.assertEqual(env["APP_WANTS_FLATSCREEN"], "true")
+        self.assertEqual(cwd, str(self.root))
+
+    def test_lepton_game_env_can_disable_flatscreen(self):
+        apk = self.root / "VrGame.apk"
+        apk.write_bytes(b"apk")
+        game = {"name": "Vr Game", "apk": str(apk), "env": {"APP_WANTS_FLATSCREEN": "false"}}
+        with patch("elowinetool.launcher.os.uname", return_value=SimpleNamespace(machine="aarch64")):
+            _, env, _ = build_game_command(game, self.lepton, None, self.settings, self.tools)
+        self.assertEqual(env["APP_WANTS_FLATSCREEN"], "false")
+
+    def test_lepton_rejected_on_x86_64(self):
+        apk = self.root / "Euclidea.apk"
+        apk.write_bytes(b"apk")
+        game = {"name": "Euclidea", "apk": str(apk), "env": {}}
+        with patch("elowinetool.launcher.os.uname", return_value=SimpleNamespace(machine="x86_64")):
+            with self.assertRaisesRegex(EWTError, "aarch64-only"):
+                build_game_command(game, self.lepton, None, self.settings, self.tools)
+
+    def test_waydroid_command_and_env(self):
+        apk = self.root / "Euclidea.apk"
+        apk.write_bytes(b"apk")
+        game = {
+            "name": "Euclidea", "apk": str(apk), "args": "--windowed",
+            "waydroid_package": "com.hil_hk.euclidea", "env": {},
+        }
+        argv, env, cwd = build_game_command(game, self.waydroid, None, self.settings, self.tools)
+        self.assertEqual(argv, ["/usr/bin/waydroid", "app", "launch", "com.hil_hk.euclidea", "--windowed"])
+        self.assertNotIn("WINEDEBUG", env)
+        self.assertEqual(cwd, str(self.root))
+
+    def test_gamescope_default_args_fullscreen_center_monitor(self):
+        self.settings.set("preferences.gamescope", True)
+        game = {"name": "Game", "exe": str(self.exe), "args": "", "env": {}}
+        tools = dict(self.tools, gamescope="/usr/bin/gamescope")
+        argv, _, _ = build_game_command(game, self.wine, None, self.settings, tools)
+        self.assertEqual(
+            argv,
+            ["/usr/bin/gamescope", "--display-index", "0", "-f", "--", "/usr/bin/wine", str(self.exe)],
+        )
+
+    def test_gamescope_args_accept_steam_launch_option(self):
+        self.settings.set("preferences.gamescope", True)
+        game = {
+            "name": "Game",
+            "exe": str(self.exe),
+            "args": "",
+            "env": {},
+            "gamescope_args": "gamescope --display-index 0 -f -- %command%",
+        }
+        tools = dict(self.tools, gamescope="/usr/bin/gamescope")
+        argv, _, _ = build_game_command(game, self.wine, None, self.settings, tools)
+        self.assertEqual(argv[:5], ["/usr/bin/gamescope", "--display-index", "0", "-f", "--"])
+        self.assertEqual(argv[5:], ["/usr/bin/wine", str(self.exe)])
+
+    def test_gamescope_game_args_override_default(self):
+        self.settings.set("preferences.gamescope", True)
+        game = {
+            "name": "Game",
+            "exe": str(self.exe),
+            "args": "",
+            "env": {},
+            "gamescope_args": "-r 1920x1080 -- %command%",
+        }
+        tools = dict(self.tools, gamescope="/usr/bin/gamescope")
+        argv, _, _ = build_game_command(game, self.wine, None, self.settings, tools)
+        self.assertEqual(
+            argv,
+            ["/usr/bin/gamescope", "-r", "1920x1080", "--", "/usr/bin/wine", str(self.exe)],
+        )
+
+    def test_gamescope_can_be_disabled_per_game(self):
+        self.settings.set("preferences.gamescope", True)
+        game = {"name": "Game", "exe": str(self.exe), "args": "", "env": {}, "wrappers": {"gamescope": False}}
+        tools = dict(self.tools, gamescope="/usr/bin/gamescope")
+        argv, _, _ = build_game_command(game, self.wine, None, self.settings, tools)
+        self.assertEqual(argv, ["/usr/bin/wine", str(self.exe)])
+
+    def test_gamescope_skips_waydroid_handoff_by_default(self):
+        self.settings.set("preferences.gamescope", True)
+        game = {"name": "Euclidea", "waydroid_package": "com.hil_hk.euclidea", "env": {}}
+        tools = dict(self.tools, gamescope="/usr/bin/gamescope")
+        argv, _, _ = build_game_command(game, self.waydroid, None, self.settings, tools)
+        self.assertEqual(argv, ["/usr/bin/waydroid", "app", "launch", "com.hil_hk.euclidea"])
+
+    def test_gamescope_can_be_forced_on_waydroid_handoff(self):
+        self.settings.set("preferences.gamescope", True)
+        game = {
+            "name": "Euclidea",
+            "waydroid_package": "com.hil_hk.euclidea",
+            "env": {},
+            "wrappers": {"gamescope": True},
+        }
+        tools = dict(self.tools, gamescope="/usr/bin/gamescope")
+        argv, _, _ = build_game_command(game, self.waydroid, None, self.settings, tools)
+        self.assertEqual(
+            argv,
+            [
+                "/usr/bin/gamescope", "--display-index", "0", "-f", "--",
+                "/usr/bin/waydroid", "app", "launch", "com.hil_hk.euclidea",
+            ],
+        )
+
+    def test_gamescope_skips_launcher_handoff_by_default(self):
+        self.settings.set("preferences.gamescope", True)
+        game = {
+            "name": "NFS Unbound",
+            "exe": str(self.exe),
+            "env": {},
+            "launch_command": ["/usr/bin/lutris", "lutris:rungameid/2"],
+        }
+        tools = dict(self.tools, gamescope="/usr/bin/gamescope")
+        argv, _, _ = build_game_command(game, self.native, None, self.settings, tools)
+        self.assertEqual(argv, ["/usr/bin/lutris", "lutris:rungameid/2"])
+
+    def test_expected_steam_launch_options_from_ewt_settings(self):
+        self.settings.set("preferences.gamescope", True)
+        game = {"name": "Game", "steam_appid": "221640", "env": {}}
+        self.assertEqual(
+            expected_steam_launch_options(game, self.settings, ""),
+            "gamescope --display-index 0 -f -- %command%",
+        )
+
+    def test_expected_steam_launch_options_corrects_mismatch(self):
+        self.settings.set("preferences.gamescope", True)
+        game = {"name": "Game", "steam_appid": "221640", "env": {}}
+        current = "gamescope --display-index 2 -- %command% -windowed"
+        self.assertEqual(
+            expected_steam_launch_options(game, self.settings, current),
+            "gamescope --display-index 0 -f -- %command% -windowed",
+        )
+
+    def test_expected_steam_launch_options_can_remove_gamescope(self):
+        game = {
+            "name": "Game", "steam_appid": "221640", "env": {},
+            "wrappers": {"gamescope": False},
+        }
+        self.settings.set("preferences.gamescope", True)
+        self.assertEqual(
+            expected_steam_launch_options(game, self.settings, "gamescope -f -- %command% -windowed"),
+            "-windowed",
+        )
+        self.assertEqual(
+            expected_steam_launch_options(game, self.settings, "-windowed"),
+            "-windowed",
+        )
+
+    def test_expected_steam_launch_options_game_override(self):
+        self.settings.set("preferences.gamescope", True)
+        game = {
+            "name": "Game", "steam_appid": "221640", "env": {},
+            "gamescope_args": "gamescope -r 1920x1080 -- %command%",
+        }
+        self.assertEqual(
+            expected_steam_launch_options(game, self.settings, ""),
+            "gamescope -r 1920x1080 -- %command%",
+        )
+
+    def test_apk_package_id_from_manifest(self):
+        apk = self.root / "Demo_1.0.apk"
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("AndroidManifest.xml", '<manifest package="com.example.demo" />')
+        self.assertEqual(apk_package_id(apk), "com.example.demo")
+
+    def test_apk_package_id_filename_fallback(self):
+        apk = self.root / "com.example.game_2.1.apk"
+        apk.write_bytes(b"not a zip")
+        self.assertEqual(apk_package_id(apk), "com.example.game")
+
+    def test_native_command(self):
+        binary = self.root / "SuperHexagon"
+        binary.write_bytes(b"\x7fELF")
+        game = {"name": "Super Hexagon", "exe": str(binary), "args": "--fullscreen", "env": {}}
+        argv, _, cwd = build_game_command(game, self.native, None, self.settings, self.tools)
+        self.assertEqual(argv, [str(binary), "--fullscreen"])
+        self.assertEqual(cwd, str(self.root))
+
+    def test_wine_flavor_commands(self):
+        game = {"name": "Game", "exe": str(self.exe), "args": "", "env": {}}
+        prefix = {"path": str(self.root / "prefix"), "arch": "win64"}
+        for runner_type in ("caffe", "vaniglia", "lutris-wine"):
+            with self.subTest(runner_type=runner_type):
+                runner = Runner(
+                    id=f"{runner_type}-test", name=runner_type, type=runner_type,
+                    binary=Path(f"/runners/{runner_type}/bin/wine"),
+                    directory=Path(f"/runners/{runner_type}/bin"),
+                )
+                argv, env, cwd = build_game_command(game, runner, prefix, self.settings, self.tools)
+                self.assertEqual(argv, [str(runner.binary), str(self.exe)])
+                self.assertEqual(env["WINEPREFIX"], prefix["path"])
+                self.assertEqual(cwd, str(self.exe.parent))
+
+    def test_emulator_commands(self):
+        game = {"name": "Game", "rom": str(self.exe), "args": "", "env": {}}
+        for runner_type in ("dolphin", "ppsspp", "scummvm", "dosbox", "ruffle"):
+            with self.subTest(runner_type=runner_type):
+                runner = Runner(
+                    id=f"{runner_type}-test", name=runner_type, type=runner_type,
+                    binary=Path(f"/emulators/{runner_type}"),
+                )
+                argv, env, _ = build_game_command(game, runner, None, self.settings, self.tools)
+                expected = [f"/emulators/{runner_type}"]
+                if runner_type == "dolphin":
+                    expected.append("-e")
+                expected.append(str(self.exe))
+                self.assertEqual(argv, expected)
+                self.assertNotIn("WINEDEBUG", env)
+
+    def test_browser_command(self):
+        html = self.root / "Ball Bros Game.htm"
+        html.write_text("<html></html>", encoding="utf-8")
+        runner = Runner(
+            id="browser-test", name="Chromium", type="browser",
+            binary=Path("/usr/bin/chromium"),
+        )
+        game = {"name": "Ball Bros", "rom": str(html), "args": "", "env": {}}
+        argv, env, cwd = build_game_command(game, runner, None, self.settings, self.tools)
+        self.assertEqual(
+            argv,
+            ["/usr/bin/chromium", f"--app={html.resolve().as_uri()}"],
+        )
+        self.assertEqual(cwd, str(self.root))
+        self.assertNotIn("WINEDEBUG", env)
+
+    def test_steam_tool_commands(self):
+        game = {
+            "name": "Game", "exe": str(self.exe), "steam_appid": "221640",
+            "args": "-windowed", "env": {},
+        }
+        expected = {
+            "luxtorpeda": ["/tools/luxtorpeda", "run", str(self.exe), "-windowed"],
+            "steamtinkerlaunch": [
+                "/tools/steamtinkerlaunch", "play", "221640", str(self.exe), "-windowed",
+            ],
+        }
+        with patch("elowinetool.launcher.find_steam_roots", return_value=[Path("/steam")]):
+            for runner_type, argv_expected in expected.items():
+                with self.subTest(runner_type=runner_type):
+                    runner = Runner(
+                        id=f"{runner_type}-test", name=runner_type, type=runner_type,
+                        binary=Path(f"/tools/{runner_type}"),
+                    )
+                    argv, env, cwd = build_game_command(game, runner, None, self.settings, self.tools)
+                    self.assertEqual(argv, argv_expected)
+                    self.assertEqual(env["SteamAppId"], "221640")
+                    self.assertEqual(
+                        env["STEAM_COMPAT_DATA_PATH"],
+                        "/steam/steamapps/compatdata/221640",
+                    )
+                    self.assertNotIn("LUX_PWD", env)
+                    self.assertEqual(cwd, str(self.root))
+
+    def test_steam_tool_appid_requirements(self):
+        runner = Runner(
+            id="stl-test", name="STL", type="steamtinkerlaunch", binary=Path("/tools/stl"),
+        )
+        game = {"name": "Steam Game", "steam_appid": "221640", "env": {}}
+        argv, _, _ = build_game_command(game, runner, None, self.settings, self.tools)
+        self.assertEqual(argv, ["/tools/stl", "play", "221640"])
+
+        lux = Runner(id="lux-test", name="Lux", type="luxtorpeda", binary=Path("/tools/lux"))
+        with self.assertRaises(EWTError):
+            build_game_command(game, lux, None, self.settings, self.tools)
+
+    def test_prefix_paths_proton(self):
+        root = self.root / "compat"
+        (root / "pfx" / "drive_c" / "windows" / "system32").mkdir(parents=True)
+        prefix = {"path": str(root), "arch": "win64"}
+        self.assertTrue(prefix_paths(prefix)["system32"].is_dir())
+        self.assertEqual(prefix_paths(prefix)["prefix"].name, "pfx")
+
+    def test_runner_env_game_override(self):
+        game = {"name": "Game", "exe": str(self.exe), "env": {"DXVK_HUD": "fps"}}
+        env = runner_env(self.wine, None, game, self.settings)
+        self.assertEqual(env["DXVK_HUD"], "fps")
+
+    def test_core_names_known(self):
+        self.assertIn("mesen", CORE_NAMES)
+        self.assertEqual(CORE_NAMES["pcsx2"][0], "LRPS2")
+
+
+@unittest.skipIf(game_row is None, f"PyGObject unavailable: {GUI_IMPORT_ERROR}")
+class TestGuiGameRow(unittest.TestCase):
+    def test_first_column_is_game_id(self):
+        game = {
+            "id": "super-hexagon", "name": "Super Hexagon",
+            "runner_id": "steam-client", "exe": "/games/SuperHexagon",
+            "source": "steam",
+        }
+        runner = Runner(id="steam-client", name="Steam client", type="steam", binary=Path("/usr/bin/steam"))
+        row = game_row(game, runner)
+        self.assertEqual(row[0], "super-hexagon")
+        self.assertEqual(row[1], "Super Hexagon")
+        self.assertEqual(row[2], "Steam client")
+        self.assertEqual(len(row), 6)
+
+
+class TestRunnerFlavors(unittest.TestCase):
+    def test_wine_flavor_detection(self):
+        discovery = Discovery(None, None)  # _wine_flavor is a pure helper
+        self.assertEqual(discovery._wine_flavor("caffe-7.10"), ("caffe", "Caffe 7.10"))
+        self.assertEqual(discovery._wine_flavor("vaniglia-6.18"), ("vaniglia", "Vaniglia 6.18"))
+        self.assertEqual(discovery._wine_flavor("lutris-7.2-2"), ("lutris-wine", "Lutris Wine 7.2-2"))
+        self.assertEqual(discovery._wine_flavor("custom-wine"), ("wine", "custom-wine"))
+
+    def test_wine_version_uses_build_version_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "build/bin/wine"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\n", encoding="utf-8")
+            (root / "build/VERSION").write_text("Wine 10.0\n", encoding="utf-8")
+            self.assertEqual(Discovery._wine_version(binary), "Wine 10.0")
+
+    def test_globbed_proton_directory_is_expanded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "Proton Experimental"
+            directory.mkdir()
+            (directory / "proton").write_text("#!/bin/sh\n", encoding="utf-8")
+            candidates = Discovery._expand_candidates(str(root / "Proton*"), "proton")
+            self.assertEqual(candidates, [directory])
+
+    def test_emulator_types_are_registered(self):
+        for runner_type in ("dolphin", "ppsspp", "scummvm", "dosbox", "ruffle"):
+            self.assertIn(runner_type, EMULATOR_TYPES)
+
+    def test_steam_tool_types_are_registered(self):
+        for runner_type in ("luxtorpeda", "steamtinkerlaunch"):
+            self.assertIn(runner_type, STEAM_TOOL_TYPES)
+
+    def test_wine_flavors_are_prefix_capable(self):
+        for runner_type in ("caffe", "vaniglia", "lutris-wine", "wine"):
+            self.assertIn(runner_type, WINE_TYPES)
+            self.assertIn(runner_type, PREFIX_TYPES)
+        self.assertIn("proton-ge", PREFIX_TYPES)
+
+
+class TestRunnerCatalog(unittest.TestCase):
+    def test_bundled_entries_are_uninstalled(self):
+        entries = load_catalog()
+        self.assertGreater(len(entries), 100)
+        self.assertTrue(all(not entry.installed for entry in entries))
+        self.assertTrue(all(not entry.enabled for entry in entries))
+        self.assertTrue(all(entry.status == "uninstalled" for entry in entries))
+
+    def test_catalog_marks_a_small_recommended_set(self):
+        entries = load_catalog()
+        recommended = [entry for entry in entries if entry.recommended]
+        self.assertGreater(len(recommended), 0)
+        self.assertLess(len(recommended), len(entries) // 5)
+        ge_entries = [entry for entry in recommended if entry.type == "proton-ge"]
+        self.assertEqual(len(ge_entries), 1)
+        self.assertTrue(ge_entries[0].id.startswith("ge-proton11-"))
+
+    def test_merge_keeps_installed_and_newest_recommended(self):
+        installed = [Runner(
+            id="caffe-7-10", name="Caffe 7.10", type="caffe",
+            binary=Path("/runners/caffe/bin/wine"), version="wine-7.10",
+        )]
+        catalog = [
+            Runner(id="caffe-6-23", name="Caffe 6.23", type="caffe",
+                   binary=MISSING_BINARY, version="6.23", status="uninstalled"),
+            Runner(id="caffe-10-0", name="Caffe 10.0", type="caffe",
+                   binary=MISSING_BINARY, version="10.0", status="uninstalled"),
+            Runner(id="browser-firefox", name="Firefox", type="browser",
+                   binary=MISSING_BINARY, status="uninstalled"),
+        ]
+        merged = merge_catalog(installed, catalog)
+        recommended = {runner.id for runner in merged if runner.recommended}
+        self.assertEqual(recommended, {"caffe-10-0"})
+
+    def test_runner_filters_combine(self):
+        runners = [
+            Runner(id="installed", name="Installed", type="wine", binary=Path("/wine"), recommended=True),
+            Runner(id="recommended", name="Recommended", type="wine",
+                   binary=MISSING_BINARY, status="uninstalled", recommended=True),
+            Runner(id="older", name="Older", type="wine",
+                   binary=MISSING_BINARY, status="uninstalled", recommended=False),
+        ]
+        self.assertEqual(
+            [runner.id for runner in filter_runners(runners, installed_only=True)],
+            ["installed"],
+        )
+        self.assertEqual(
+            [runner.id for runner in filter_runners(runners, recommended_only=True)],
+            ["installed", "recommended"],
+        )
+        self.assertEqual(
+            [runner.id for runner in filter_runners(
+                runners, installed_only=True, recommended_only=True
+            )],
+            ["installed"],
+        )
+
+    def test_installed_latest_version_stays_recommended(self):
+        installed = [Runner(
+            id="ppsspp-system", name="PPSSPP", type="ppsspp",
+            binary=Path("/usr/bin/ppsspp"), version="v1.20.4",
+        )]
+        catalog = [Runner(
+            id="ppsspp-1-20-3", name="PPSSPP 1.20.3", type="ppsspp",
+            binary=MISSING_BINARY, version="1.20.3", status="uninstalled",
+        )]
+        merged = merge_catalog(installed, catalog)
+        self.assertEqual(
+            {runner.id for runner in merged if runner.recommended},
+            {"ppsspp-system"},
+        )
+
+    def test_merge_marks_installed_and_keeps_missing_versions(self):
+        installed = [Runner(
+            id="caffe-7-10", name="Caffe 7.10", type="caffe",
+            binary=Path("/runners/caffe/bin/wine"), version="wine-7.10",
+        )]
+        catalog = [
+            Runner(
+                id="caffe-7-10", name="Caffe 7.10", type="caffe",
+                binary=MISSING_BINARY, version="7.10", enabled=False,
+                status="uninstalled",
+            ),
+            Runner(
+                id="caffe-6-23", name="Caffe 6.23", type="caffe",
+                binary=MISSING_BINARY, version="6.23", enabled=False,
+                status="uninstalled",
+            ),
+        ]
+        merged = merge_catalog(installed, catalog)
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0].status, "installed")
+        self.assertEqual(merged[1].id, "caffe-6-23")
+        self.assertEqual(merged[1].status, "uninstalled")
+
+    def test_merge_matches_verbose_installed_versions(self):
+        installed = [
+            Runner(
+                id="dolphin-system", name="Dolphin", type="dolphin",
+                binary=Path("/usr/bin/dolphin-emu"), version="Dolphin 2609",
+            ),
+            Runner(
+                id="ge-proton11-14", name="GE-Proton11-14", type="proton-ge",
+                binary=Path("/proton/ge/proton"),
+                version="1795427215-GE-Proton11-14",
+            ),
+        ]
+        catalog = [
+            Runner(
+                id="dolphin-2609", name="Dolphin 2609", type="dolphin",
+                binary=MISSING_BINARY, version="2609", enabled=False,
+                status="uninstalled",
+            ),
+            Runner(
+                id="dolphin-2606", name="Dolphin 2606", type="dolphin",
+                binary=MISSING_BINARY, version="2606", enabled=False,
+                status="uninstalled",
+            ),
+            Runner(
+                id="dolphin-2609a", name="Dolphin 2609a", type="dolphin",
+                binary=MISSING_BINARY, version="2609a", enabled=False,
+                status="uninstalled",
+            ),
+            Runner(
+                id="ge-proton11-14", name="GE-Proton11-14", type="proton-ge",
+                binary=MISSING_BINARY, version="11-14", enabled=False,
+                status="uninstalled",
+            ),
+            Runner(
+                id="ge-proton11-13", name="GE-Proton11-13", type="proton-ge",
+                binary=MISSING_BINARY, version="11-13", enabled=False,
+                status="uninstalled",
+            ),
+        ]
+        merged = merge_catalog(installed, catalog)
+        missing = {runner.id for runner in merged if not runner.installed}
+        self.assertEqual(missing, {"dolphin-2606", "dolphin-2609a", "ge-proton11-13"})
+
+    def test_merge_keeps_distinct_patch_versions(self):
+        installed = [Runner(
+            id="ppsspp-system", name="PPSSPP", type="ppsspp",
+            binary=Path("/usr/bin/ppsspp"), version="v1.20.4",
+        )]
+        catalog = [
+            Runner(id="ppsspp-1-20", name="PPSSPP 1.20", type="ppsspp",
+                   binary=MISSING_BINARY, version="1.20", enabled=False, status="uninstalled"),
+            Runner(id="ppsspp-1-20-4", name="PPSSPP 1.20.4", type="ppsspp",
+                   binary=MISSING_BINARY, version="1.20.4", enabled=False, status="uninstalled"),
+        ]
+        merged = merge_catalog(installed, catalog)
+        missing = {runner.id for runner in merged if not runner.installed}
+        self.assertEqual(missing, {"ppsspp-1-20"})
+
+    def test_discovery_cache_disables_uninstalled_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = Paths(Path(tmp) / "config", Path(tmp) / "data")
+            settings = Settings(paths)
+            discovery = Discovery(settings, paths)
+            discovery._save_cache(paths.cache_dir / "runners.json", [Runner(
+                id="missing-wine", name="Wine 99.0", type="wine",
+                binary=MISSING_BINARY, version="99.0", enabled=True,
+                status="uninstalled",
+            )])
+            loaded = discovery.runners()
+            found = next(runner for runner in loaded if runner.id == "missing-wine")
+            self.assertFalse(found.enabled)
+            self.assertEqual(found.status, "uninstalled")
+
+    def test_uninstalled_runner_cannot_launch(self):
+        runner = Runner(
+            id="wine-missing", name="Wine 99.0", type="wine",
+            binary=MISSING_BINARY, version="99.0", status="uninstalled",
+        )
+        game = {"name": "Game", "exe": "/game.exe", "args": "", "env": {}}
+        with self.assertRaises(EWTError):
+            build_game_command(
+                game,
+                runner,
+                None,
+                Settings(Paths(Path("/tmp/ewt-catalog"), Path("/tmp/ewt-catalog-data"))),
+                {},
+            )
+
+
+class TestLauncherImports(unittest.TestCase):
+    def test_lutris_config_import_hands_off_to_lutris(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            config_dir = home / ".local/share/lutris/games"
+            config_dir.mkdir(parents=True)
+            executable = root / "Game.exe"
+            executable.write_bytes(b"exe")
+            lutris = root / "lutris"
+            lutris.write_text("#!/bin/sh\n", encoding="utf-8")
+            (config_dir / "test.yml").write_text(
+                "runner: wine\n"
+                "game:\n"
+                "  name: Imported Game\n"
+                f"  exe: {executable}\n"
+                "  args: -windowed\n"
+                "  working_dir: ''\n",
+                encoding="utf-8",
+            )
+            runners = [
+                Runner(id="wine-test", name="Wine", type="wine", binary=Path("/usr/bin/wine")),
+                Runner(id="native-linux", name="Native Linux", type="native", binary=Path("/usr/bin/env")),
+            ]
+            store = Store(Paths(root / "config", root / "data"))
+            with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                "elowinetool.launchers.shutil.which", return_value=str(lutris)
+            ):
+                counts = import_launchers(store, runners, ["lutris"])
+            self.assertEqual(counts["lutris"], 1)
+            game = next(iter(store.games().values()))
+            self.assertEqual(game["source"], "lutris")
+            self.assertEqual(game["runner_id"], "wine-test")
+            self.assertEqual(game["exe"], str(executable))
+            self.assertEqual(game["launch_command"], [str(lutris), "lutris:rungame/test"])
+            argv, _, _ = build_game_command(game, runners[0], None, Settings(Paths(root / "c", root / "d")), {})
+            self.assertEqual(argv, [str(lutris), "lutris:rungame/test"])
+
+    def test_lutris_handoff_prefers_lutris_wine_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            config_dir = home / ".local/share/lutris/games"
+            config_dir.mkdir(parents=True)
+            executable = root / "Game.exe"
+            executable.write_bytes(b"exe")
+            lutris = root / "lutris"
+            lutris.write_text("#!/bin/sh\n", encoding="utf-8")
+            (config_dir / "test.yml").write_text(
+                "runner: wine\n"
+                "game:\n"
+                "  name: Imported Game\n"
+                f"  exe: {executable}\n",
+                encoding="utf-8",
+            )
+            runners = [
+                Runner(id="wine-system", name="Wine", type="wine", binary=Path("/usr/bin/wine")),
+                Runner(id="lutris-wine-7-2-2", name="Lutris Wine", type="lutris-wine", binary=Path("/tmp/wine")),
+                Runner(id="native-linux", name="Native Linux", type="native", binary=Path("/usr/bin/env")),
+            ]
+            store = Store(Paths(root / "config", root / "data"))
+            with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                "elowinetool.launchers.shutil.which", return_value=str(lutris)
+            ):
+                counts = import_launchers(store, runners, ["lutris"])
+            self.assertEqual(counts["lutris"], 1)
+            game = next(iter(store.games().values()))
+            self.assertEqual(game["runner_id"], "lutris-wine-7-2-2")
+            self.assertEqual(game["launch_command"], [str(lutris), "lutris:rungame/test"])
+
+    def test_lutris_import_falls_back_when_lutris_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            config_dir = home / ".local/share/lutris/games"
+            config_dir.mkdir(parents=True)
+            executable = root / "Game.exe"
+            executable.write_bytes(b"exe")
+            (config_dir / "test.yml").write_text(
+                "runner: wine\n"
+                "game:\n"
+                "  name: Imported Game\n"
+                f"  exe: {executable}\n",
+                encoding="utf-8",
+            )
+            runner = Runner(id="wine-test", name="Wine", type="wine", binary=Path("/usr/bin/wine"))
+            store = Store(Paths(root / "config", root / "data"))
+            with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                "elowinetool.launchers.shutil.which", return_value=None
+            ):
+                counts = import_launchers(store, [runner], ["lutris"])
+            self.assertEqual(counts["lutris"], 1)
+            game = next(iter(store.games().values()))
+            self.assertEqual(game["runner_id"], "wine-test")
+            self.assertIsNone(game["launch_command"])
+
+    def test_lutris_database_game_import_uses_matched_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            configs_dir = home / ".local/share/lutris/games"
+            configs_dir.mkdir(parents=True)
+            game_dir = home / "Games/ea-app"
+            exe = (
+                game_dir / "drive_c/Program Files/Electronic Arts/EA Desktop/"
+                "EA Desktop/EALauncher.exe"
+            )
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"exe")
+
+            connection = sqlite3.connect(home / ".local/share/lutris/pga.db")
+            try:
+                connection.execute(
+                    "CREATE TABLE games (id INTEGER, name TEXT, slug TEXT, runner TEXT, "
+                    "directory TEXT, executable TEXT, configpath TEXT, service_id TEXT, "
+                    "installed INTEGER)"
+                )
+                connection.executemany(
+                    "INSERT INTO games VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (1, "EA App", "ea-app", "wine", str(game_dir), "", "", None, 1),
+                        (2, "Need for Speed Unbound", "ea-app", "wine", str(game_dir), "", "", None, 1),
+                    ],
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            config_body = (
+                "game:\n"
+                "  name: EA App\n"
+                "  exe: drive_c/Program Files/Electronic Arts/EA Desktop/"
+                "EA Desktop/EALauncher.exe\n"
+                "  prefix: " + str(game_dir) + "\n"
+                "  args: origin2://game/launch?offerIds=196787\n"
+                "game_slug: ea-app\n"
+                "slug: ea-app-standard\n"
+            )
+            (configs_dir / "ea-app-standard-1.yml").write_text(config_body, encoding="utf-8")
+            (configs_dir / "need-for-speed-unbound-ea_app-2.yml").write_text(
+                config_body, encoding="utf-8"
+            )
+
+            lutris = root / "lutris"
+            lutris.write_text("#!/bin/sh\n", encoding="utf-8")
+            runners = [
+                Runner(id="wine-system", name="Wine", type="wine", binary=Path("/usr/bin/wine")),
+                Runner(id="native-linux", name="Native Linux", type="native", binary=Path("/usr/bin/env")),
+            ]
+            store = Store(Paths(root / "config", root / "data"))
+            with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                "elowinetool.launchers.shutil.which", return_value=str(lutris)
+            ):
+                counts = import_launchers(store, runners, ["lutris"])
+
+            self.assertEqual(counts["lutris"], 1)
+            game = next(iter(store.games().values()))
+            self.assertEqual(game["name"], "Need for Speed Unbound")
+            self.assertEqual(game["exe"], str(exe))
+            self.assertEqual(game["args"], "origin2://game/launch?offerIds=196787")
+            self.assertEqual(game["runner_id"], "wine-system")
+            self.assertEqual(game["launch_command"], [str(lutris), "lutris:rungameid/2"])
+            argv, _, _ = build_game_command(
+                game, runners[0], None, Settings(Paths(root / "c", root / "d")), {}
+            )
+            self.assertEqual(argv, [str(lutris), "lutris:rungameid/2"])
+
+
+    def test_bottles_import_does_not_create_unused_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            bottle_dir = home / ".local/share/bottles/bottles/Empty"
+            bottle_dir.mkdir(parents=True)
+            (bottle_dir / "bottle.yml").write_text(
+                "Name: Empty\nPath: Empty\nRunner: wine-system\nPrograms: {}\n",
+                encoding="utf-8",
+            )
+            runner = Runner(id="wine-system", name="Wine", type="wine", binary=Path("/usr/bin/wine"))
+            store = Store(Paths(root / "config", root / "data"))
+            with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                "elowinetool.launchers.run_command",
+                return_value=SimpleNamespace(stdout="[]"),
+            ):
+                counts = import_launchers(store, [runner], ["bottles"])
+            self.assertEqual(counts["bottles"], 0)
+            self.assertEqual(store.prefixes(), {})
+
+    def test_rom_import_routes_new_formats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rom_root = root / "ROMs"
+            flash = rom_root / "Flash"
+            j2me = rom_root / "J2ME"
+            html = rom_root / "HTML"
+            ps2 = rom_root / "PS2"
+            ps1 = rom_root / "PS1"
+            dos = rom_root / "DOS" / "DOS Game"
+            for directory in (flash, j2me, html, ps2, ps1, dos):
+                directory.mkdir(parents=True)
+
+            (flash / "cellcraft.swf").write_bytes(b"swf")
+            (j2me / "GoGamz-god-of-war-betrayal.jar").write_bytes(b"jar")
+            (html / "Ball Bros Game.htm").write_text("<html></html>", encoding="utf-8")
+            for folder, name in ((ps2, "MGS"), (ps1, "LSD")):
+                (folder / f"{name}.cue").write_text("FILE", encoding="utf-8")
+                (folder / f"{name}.bin").write_bytes(b"bin")
+            (ps2 / "Unpaired.bin").write_bytes(b"bin")
+            (rom_root / "README.md").write_text("docs", encoding="utf-8")
+            (dos / "RUNME.BAT").write_text("@echo off\n", encoding="utf-8")
+            (dos / "SETUP.EXE").write_bytes(b"exe")
+
+            retro = Runner(
+                id="retroarch-test", name="RetroArch", type="retroarch",
+                binary=Path("/usr/bin/retroarch"),
+                cores=[
+                    {"id": "mednafen_psx", "name": "Beetle PSX", "system": "PlayStation", "path": "/core/psx.so"},
+                    {"id": "pcsx2", "name": "LRPS2", "system": "PlayStation 2", "path": "/core/pcsx2.so"},
+                    {"id": "freej2me_plus", "name": "FreeJ2ME+", "system": "Java ME", "path": "/core/j2me.so"},
+                ],
+            )
+            runners = [
+                retro,
+                Runner(id="ruffle-test", name="Ruffle", type="ruffle", binary=Path("/usr/bin/ruffle")),
+                Runner(id="browser-test", name="Chromium", type="browser", binary=Path("/usr/bin/chromium")),
+                Runner(id="dosbox-test", name="DOSBox", type="dosbox", binary=Path("/usr/bin/dosbox")),
+            ]
+            store = Store(Paths(root / "config", root / "data"))
+            settings = Settings(Paths(root / "config", root / "data"))
+
+            count = import_roms(store, settings, runners, [rom_root])
+            self.assertEqual(count, 6)
+            games = {game["id"]: game for game in store.games().values()}
+            self.assertEqual(games["cellcraft"]["runner_id"], "ruffle-test")
+            self.assertEqual(
+                games["gogamz-god-of-war-betrayal"]["core_id"], "freej2me_plus",
+            )
+            self.assertEqual(games["ball-bros-game"]["runner_id"], "browser-test")
+            self.assertEqual(games["mgs"]["core_id"], "pcsx2")
+            self.assertEqual(games["lsd"]["core_id"], "mednafen_psx")
+            self.assertEqual(games["dos-game"]["exe"], str(dos / "RUNME.BAT"))
+            self.assertFalse(any(str(game.get("rom", "")).endswith(".bin") for game in games.values()))
+
+
+class TestSteamImport(unittest.TestCase):
+    def _steam_library(self, root: Path, exes: list[str]) -> tuple[Path, Store, Settings]:
+        steam = root / "steam"
+        common = steam / "steamapps/common/Yume Nikki"
+        for relative in exes:
+            target = common / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"exe")
+        (steam / "steamapps/appmanifest_650700.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"650700"\n'
+            '\t"name"\t\t"Yume Nikki"\n\t"installdir"\t\t"Yume Nikki"\n}\n',
+            encoding="utf-8",
+        )
+        paths = Paths(root / "config", root / "data")
+        return steam, Store(paths), Settings(paths)
+
+    def _runners(self) -> list[Runner]:
+        return [
+            Runner(id="steam-client", name="Steam", type="steam", binary=Path("/usr/bin/steam")),
+            Runner(
+                id="proton-experimental", name="Proton Experimental", type="proton",
+                binary=Path("/proton"),
+            ),
+        ]
+
+    def test_nested_windows_executable_is_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steam, store, settings = self._steam_library(Path(tmp), ["yumenikki/RPG_RT.exe"])
+            with patch("elowinetool.games.steam_libraries", return_value=[steam]):
+                created, updated = import_steam(store, settings, self._runners())
+            self.assertEqual((created, updated), (1, 0))
+            game = next(iter(store.games().values()))
+            self.assertEqual(game["runner_id"], "proton-experimental")
+            self.assertEqual(game["exe"], str(steam / "steamapps/common/Yume Nikki/yumenikki/RPG_RT.exe"))
+            self.assertTrue(game["launch_via_steam"])
+            self.assertIn("Windows executable", game["notes"])
+
+    def test_steam_compat_prefix_is_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steam, store, settings = self._steam_library(Path(tmp), ["yumenikki/RPG_RT.exe"])
+            compat = steam / "steamapps/compatdata/650700"
+            (compat / "pfx").mkdir(parents=True)
+            with patch("elowinetool.games.steam_libraries", return_value=[steam]):
+                import_steam(store, settings, self._runners())
+            game = next(iter(store.games().values()))
+            self.assertEqual(game["prefix_id"], "yume-nikki-steam-prefix")
+            prefix = store.get_prefix("yume-nikki-steam-prefix")
+            self.assertEqual(prefix["path"], str(compat))
+            self.assertEqual(prefix["runner_id"], "proton-experimental")
+
+    def test_steam_import_corrects_misclassified_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steam, store, settings = self._steam_library(root, ["yumenikki/RPG_RT.exe"])
+            store.add_game(make_game(
+                "Yume Nikki", runner_id="steam-client", source="steam",
+                steam_appid="650700", workdir=str(steam / "steamapps/common/Yume Nikki"),
+            ))
+            with patch("elowinetool.games.steam_libraries", return_value=[steam]):
+                created, updated = import_steam(store, settings, self._runners())
+            self.assertEqual((created, updated), (0, 1))
+            game = next(iter(store.games().values()))
+            self.assertEqual(game["runner_id"], "proton-experimental")
+            self.assertTrue(game["exe"].endswith("RPG_RT.exe"))
+            self.assertTrue(game["launch_via_steam"])
+            self.assertIsNone(game.get("prefix_id"))
+
+    def test_ambiguous_nested_executables_stay_on_steam(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steam, store, settings = self._steam_library(
+                Path(tmp), ["LaunchPad/LaunchPad.exe", "LaunchPad/7za.exe"]
+            )
+            with patch("elowinetool.games.steam_libraries", return_value=[steam]):
+                created, _ = import_steam(store, settings, self._runners())
+            self.assertEqual(created, 1)
+            game = next(iter(store.games().values()))
+            self.assertEqual(game["runner_id"], "steam-client")
+            self.assertIsNone(game.get("exe"))
+
+
+class TestNativeDetection(unittest.TestCase):
+    def test_find_game_binary_ignores_libraries_and_uploaders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Super Hexagon"
+            (root / "lib64").mkdir(parents=True)
+            game_binary = root / "SuperHexagon"
+            game_binary.write_bytes(b"\x7fELF")
+            game_binary.chmod(0o755)
+            library = root / "lib64" / "libsteam_api.so"
+            library.write_bytes(b"\x7fELF")
+            library.chmod(0o755)
+            uploader = root / "OHWorkshopUploaderLinux"
+            uploader.write_bytes(b"\x7fELF")
+            uploader.chmod(0o755)
+            found = find_native_executable(root, "Super Hexagon", "221640")
+            self.assertEqual(found, game_binary)
+
+    def test_shell_launcher_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Factorio"
+            root.mkdir()
+            launcher = root / "factorio"
+            launcher.write_text("#!/bin/bash\nexec ./bin/factorio\n", encoding="utf-8")
+            launcher.chmod(0o755)
+            self.assertEqual(find_native_executable(root, "Factorio", "427520"), launcher)
+
+
+class TestLauncherDetection(unittest.TestCase):
+    def test_detect_launchers_includes_lutris_clients_and_games(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            bin_dir = home / "bin"
+            bin_dir.mkdir(parents=True)
+            lutris = bin_dir / "lutris"
+            steam = bin_dir / "steam"
+            bedrock = bin_dir / "BedrockOnLinux-2.3.1-x86_64.AppImage"
+            for path in (lutris, steam, bedrock):
+                path.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            data_root = home / ".local/share/lutris"
+            configs_dir = data_root / "games"
+            configs_dir.mkdir(parents=True)
+            game_dir = home / "Games/ea-app"
+            exe = (
+                game_dir / "drive_c/Program Files/Electronic Arts/EA Desktop/"
+                "EA Desktop/EALauncher.exe"
+            )
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"exe")
+
+            connection = sqlite3.connect(data_root / "pga.db")
+            try:
+                connection.execute(
+                    "CREATE TABLE games (id INTEGER, name TEXT, slug TEXT, runner TEXT, "
+                    "directory TEXT, executable TEXT, configpath TEXT, service_id TEXT, "
+                    "installed INTEGER)"
+                )
+                connection.executemany(
+                    "INSERT INTO games VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (1, "EA App", "ea-app", "wine", str(game_dir), "", "", None, 1),
+                        (2, "Need for Speed Unbound", "ea-app", "wine", str(game_dir), "", "", None, 1),
+                    ],
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            def config_text(args: str = "") -> str:
+                text = (
+                    "game:\n"
+                    "  name: EA App\n"
+                    "  exe: drive_c/Program Files/Electronic Arts/EA Desktop/"
+                    "EA Desktop/EALauncher.exe\n"
+                    "  prefix: " + str(game_dir) + "\n"
+                )
+                if args:
+                    text += "  args: " + args + "\n"
+                return text + "game_slug: ea-app\nslug: ea-app-standard\n"
+
+            (configs_dir / "ea-app-standard-1.yml").write_text(config_text(), encoding="utf-8")
+            (configs_dir / "need-for-speed-unbound-ea_app-2.yml").write_text(
+                config_text("origin2://game/launch?offerIds=196787"), encoding="utf-8"
+            )
+
+            shortcuts = game_dir / "drive_c/proton_shortcuts"
+            shortcuts.mkdir(parents=True)
+            (shortcuts / "EA.desktop").write_text(
+                "[Desktop Entry]\n"
+                f"Path={game_dir}/drive_c/Program Files/Electronic Arts/EA Desktop/"
+                "13.836.0.6349/EA Desktop\n",
+                encoding="utf-8",
+            )
+
+            tools = {
+                "lutris": str(lutris),
+                "steam": str(steam),
+                "bedrock-on-linux": str(bedrock),
+            }
+            with patch("elowinetool.launchers.Path.home", return_value=home), patch(
+                "elowinetool.launchers.shutil.which", side_effect=lambda name: None
+            ):
+                entries = detect_launchers(tools)
+
+            by_id = {entry.id: entry for entry in entries}
+            self.assertIn("steam", by_id)
+            self.assertIn("lutris", by_id)
+            self.assertIn("bedrock-on-linux", by_id)
+            self.assertEqual(by_id["bedrock-on-linux"].version, "2.3.1")
+            ea = by_id["lutris-ea-app"]
+            self.assertEqual(ea.kind, "Game client")
+            self.assertEqual(ea.command, [str(lutris), "lutris:rungameid/1"])
+            self.assertEqual(ea.version, "13.836.0.6349")
+
+            nfs = by_id["lutris-game-need-for-speed-unbound-2"]
+            self.assertEqual(nfs.kind, "Lutris game")
+            self.assertEqual(nfs.name, "Need for Speed Unbound")
+            self.assertEqual(nfs.command, [str(lutris), "lutris:rungameid/2"])
+            self.assertEqual(nfs.path, game_dir)
+            self.assertNotIn("lutris-game-ea-app-1", by_id)
+
+
+class TestMinecraftDetection(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.bin = self.home / "bin"
+        self.bin.mkdir()
+        self.paths = Paths(self.root / "config", self.root / "data")
+        self.settings = Settings(self.paths)
+        self.native = Runner(
+            id="native-linux", name="Native Linux", type="native",
+            binary=Path("/usr/bin/env"),
+        )
+        self.runners = [self.native]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _detect(self, launchers: dict[str, str]):
+        def fake_which(name: str) -> str | None:
+            path = self.bin / name
+            return str(path) if name in launchers else None
+
+        with patch("elowinetool.minecraft.Path.home", return_value=self.home), patch(
+            "elowinetool.minecraft.shutil.which", side_effect=fake_which
+        ):
+            return detect_minecraft(self.settings, self.runners)
+
+    def _import(self, launchers: dict[str, str]):
+        def fake_which(name: str) -> str | None:
+            path = self.bin / name
+            return str(path) if name in launchers else None
+
+        store = Store(self.paths)
+        with patch("elowinetool.minecraft.Path.home", return_value=self.home), patch(
+            "elowinetool.minecraft.shutil.which", side_effect=fake_which
+        ):
+            return store, import_minecraft(store, self.settings, self.runners)
+
+    def test_official_java_version(self):
+        version_dir = self.home / ".minecraft/versions/1.21.10"
+        version_dir.mkdir(parents=True)
+        (version_dir / "1.21.10.json").write_text(
+            '{"id": "1.21.10", "type": "release"}', encoding="utf-8"
+        )
+        entries = self._detect({"minecraft-launcher": "minecraft-launcher"})
+        java = [entry for entry in entries if entry.edition == "Java"]
+        self.assertEqual(len(java), 1)
+        self.assertEqual(java[0].version, "1.21.10")
+        self.assertEqual(java[0].source, "official-launcher")
+        self.assertEqual(java[0].exe, self.bin / "minecraft-launcher")
+        self.assertEqual(java[0].runner_id, "native-linux")
+        self.assertFalse(any(entry.edition == "Bedrock" for entry in entries))
+
+    def test_prism_instance_uses_launch_argument(self):
+        instance = self.home / ".local/share/PrismLauncher/instances/FabulouslyOptimized"
+        instance.mkdir(parents=True)
+        (instance / "mmc-pack.json").write_text(
+            '{"components": [{"uid": "net.minecraft", "version": "1.20.4"}]}',
+            encoding="utf-8",
+        )
+        (instance / "instance.cfg").write_text("name=Fabulously Optimized\n", encoding="utf-8")
+        entries = self._detect({"prismlauncher": "prismlauncher"})
+        prism = next(entry for entry in entries if entry.source == "prism-instance")
+        self.assertEqual(prism.version, "1.20.4")
+        self.assertIn("FabulouslyOptimized", prism.args)
+        self.assertIn("--launch", prism.args)
+
+    def test_bedrock_on_linux_selected_version_imports(self):
+        root = self.home / ".local/share/bedrock-on-linux"
+        game_dir = root / "games/release/1.26.65.1"
+        game_dir.mkdir(parents=True)
+        (root / "settings.json").write_text(
+            '{"mc_version": "1.26.65.1", "game_dir": "' + str(game_dir) + '"}',
+            encoding="utf-8",
+        )
+        (game_dir / ".bedrock-on-linux-install.json").write_text(
+            '{"version": "1.26.65.1", "edition": "release"}', encoding="utf-8"
+        )
+        launcher = self.bin / "bedrock-on-linux"
+        launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        entries = self._detect({"bedrock-on-linux": "bedrock-on-linux"})
+        bol = [entry for entry in entries if entry.source == "bedrock-on-linux"]
+        self.assertEqual(len(bol), 1)
+        self.assertEqual(bol[0].version, "1.26.65.1")
+        self.assertEqual(bol[0].args, "play")
+        self.assertEqual(bol[0].runner_id, "native-linux")
+
+        store, (created, updated) = self._import({"bedrock-on-linux": "bedrock-on-linux"})
+        self.assertEqual((created, updated), (1, 0))
+        game = next(iter(store.games().values()))
+        argv, _, cwd = build_game_command(game, self.native, None, self.settings, {})
+        self.assertEqual(argv, [str(launcher), "play"])
+        self.assertEqual(cwd, str(root))
+
+    def test_bedrock_on_linux_non_selected_version_is_detected_not_imported(self):
+        root = self.home / ".local/share/bedrock-on-linux"
+        current = root / "games/release/1.26.65.1"
+        older = root / "games/release/1.26.60.0"
+        for version_dir in (current, older):
+            version_dir.mkdir(parents=True)
+            (version_dir / ".bedrock-on-linux-install.json").write_text(
+                f'{{"version": "{version_dir.name}"}}', encoding="utf-8"
+            )
+        (root / "settings.json").write_text(
+            f'{{"mc_version": "1.26.65.1", "game_dir": "{current}"}}', encoding="utf-8"
+        )
+        entries = self._detect({"bedrock-on-linux": "bedrock-on-linux"})
+        bol = [entry for entry in entries if entry.source == "bedrock-on-linux"]
+        self.assertEqual(len(bol), 2)
+        by_version = {entry.version: entry for entry in bol}
+        self.assertEqual(by_version["1.26.65.1"].runner_id, "native-linux")
+        self.assertIsNone(by_version["1.26.60.0"].runner_id)
+
+        store, (created, _) = self._import({"bedrock-on-linux": "bedrock-on-linux"})
+        self.assertEqual(created, 1)
+        self.assertEqual(len(store.games()), 1)
+
+    def test_bedrock_apk_with_mcpelauncher(self):
+        downloads = self.home / "Downloads"
+        downloads.mkdir()
+        apk = downloads / "minecraft-1.21.80.apk"
+        apk.write_bytes(b"apk")
+        entries = self._detect({"mcpelauncher-ui-qt": "mcpelauncher-ui-qt"})
+        bedrock = [entry for entry in entries if entry.edition == "Bedrock"]
+        self.assertEqual(len(bedrock), 1)
+        self.assertEqual(bedrock[0].version, "1.21.80")
+        self.assertEqual(bedrock[0].source, "mcpelauncher")
+        self.assertEqual(bedrock[0].exe, self.bin / "mcpelauncher-ui-qt")
+
+    def test_bedrock_apk_with_lepton_only(self):
+        downloads = self.home / "Downloads"
+        downloads.mkdir()
+        apk = downloads / "com.mojang.minecraftpe-1.21.80.apk"
+        apk.write_bytes(b"apk")
+        lepton = Runner(
+            id="lepton-steam", name="Lepton", type="lepton", binary=Path("/lepton/lepton"),
+        )
+        with patch("elowinetool.minecraft.Path.home", return_value=self.home), patch(
+            "elowinetool.minecraft.shutil.which", return_value=None
+        ):
+            entries = detect_minecraft(self.settings, [self.native, lepton])
+        bedrock = [entry for entry in entries if entry.edition == "Bedrock"]
+        self.assertEqual(len(bedrock), 1)
+        self.assertEqual(bedrock[0].source, "android-apk")
+        self.assertEqual(bedrock[0].runner_id, "lepton-steam")
+        self.assertEqual(bedrock[0].apk, apk)
+
+    def test_windows_bedrock_in_wine_prefix(self):
+        prefix = self.home / ".wine/drive_c/Program Files/WindowsApps/Minecraft.Windows.exe"
+        prefix.parent.mkdir(parents=True)
+        prefix.write_bytes(b"exe")
+        wine = Runner(id="wine-system", name="Wine", type="wine", binary=Path("/usr/bin/wine"))
+        with patch("elowinetool.minecraft.Path.home", return_value=self.home), patch(
+            "elowinetool.minecraft.shutil.which", return_value=None
+        ):
+            entries = detect_minecraft(self.settings, [self.native, wine])
+        bedrock = [entry for entry in entries if entry.edition == "Bedrock"]
+        self.assertEqual(len(bedrock), 1)
+        self.assertEqual(bedrock[0].source, "windows-wine")
+        self.assertEqual(bedrock[0].runner_id, "wine-system")
+        self.assertEqual(bedrock[0].exe, prefix)
+
+    def test_import_creates_separate_game_per_java_version(self):
+        for version in ("26.3", "26.4-pre-1"):
+            version_dir = self.home / f".minecraft/versions/{version}"
+            version_dir.mkdir(parents=True)
+            (version_dir / f"{version}.json").write_text(
+                f'{{"id": "{version}", "type": "release"}}', encoding="utf-8"
+            )
+        store, (created, updated) = self._import({"minecraft-launcher": "minecraft-launcher"})
+        self.assertEqual((created, updated), (2, 0))
+        games = list(store.games().values())
+        self.assertEqual(len(games), 2)
+        self.assertEqual(
+            {game["minecraft_version"] for game in games},
+            {"26.3", "26.4-pre-1"},
+        )
+
+    def test_extra_minecraft_paths_detect_java_version(self):
+        custom = self.root / "custom-minecraft"
+        version_dir = custom / "versions/24.1"
+        version_dir.mkdir(parents=True)
+        (version_dir / "24.1.json").write_text(
+            '{"id": "24.1", "type": "release"}', encoding="utf-8"
+        )
+        self.settings.set("extra_minecraft_paths", [str(custom)])
+        entries = self._detect({"minecraft-launcher": "minecraft-launcher"})
+        java = [entry for entry in entries if entry.edition == "Java"]
+        self.assertEqual(len(java), 1)
+        self.assertEqual(java[0].version, "24.1")
+        self.assertIn(custom, java[0].path.parents)
+
+    def test_imported_java_game_builds_native_command(self):
+        version_dir = self.home / ".minecraft/versions/1.21.10"
+        version_dir.mkdir(parents=True)
+        (version_dir / "1.21.10.json").write_text(
+            '{"id": "1.21.10", "type": "release"}', encoding="utf-8"
+        )
+        launcher = self.bin / "minecraft-launcher"
+        launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        store, (created, _) = self._import({"minecraft-launcher": "minecraft-launcher"})
+        self.assertEqual(created, 1)
+        game = next(iter(store.games().values()))
+        argv, _, cwd = build_game_command(game, self.native, None, self.settings, {})
+        self.assertEqual(argv, [str(launcher)])
+        self.assertEqual(cwd, str(self.home / ".minecraft"))
+
+    def test_import_is_idempotent(self):
+        version_dir = self.home / ".minecraft/versions/1.21.10"
+        version_dir.mkdir(parents=True)
+        (version_dir / "1.21.10.json").write_text(
+            '{"id": "1.21.10", "type": "release"}', encoding="utf-8"
+        )
+        store, (created, updated) = self._import({"minecraft-launcher": "minecraft-launcher"})
+        self.assertEqual((created, updated), (1, 0))
+        game = next(iter(store.games().values()))
+        self.assertEqual(game["source"], "minecraft")
+        self.assertEqual(game["runner_id"], "native-linux")
+        self.assertEqual(game["minecraft_edition"], "Java")
+        self.assertEqual(game["minecraft_version"], "1.21.10")
+        store2, (created2, updated2) = self._import({"minecraft-launcher": "minecraft-launcher"})
+        self.assertEqual((created2, updated2), (0, 1))
+        self.assertEqual(len(store2.games()), 1)
+
+    def test_reimport_preserves_user_edits(self):
+        version_dir = self.home / ".minecraft/versions/1.21.10"
+        version_dir.mkdir(parents=True)
+        (version_dir / "1.21.10.json").write_text(
+            '{"id": "1.21.10", "type": "release"}', encoding="utf-8"
+        )
+        store, _ = self._import({"minecraft-launcher": "minecraft-launcher"})
+        game_id = next(iter(store.games()))
+        store.update_game(game_id, {
+            "name": "My Java build", "args": "-custom", "notes": "My own notes",
+        })
+
+        store2, _ = self._import({"minecraft-launcher": "minecraft-launcher"})
+        game = store2.get_game(game_id)
+        self.assertEqual(game["name"], "My Java build")
+        self.assertEqual(game["args"], "-custom")
+        self.assertEqual(game["notes"], "My own notes")
+        self.assertEqual(game["minecraft_version"], "1.21.10")
+
+
+class TestRobustness(unittest.TestCase):
+    def test_stray_vdf_braces_do_not_truncate_parse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "broken.vdf"
+            file.write_text(
+                '"root" { "appid" "123" } } "tail" "2"', encoding="utf-8"
+            )
+            data = parse_vdf(file)
+            self.assertEqual(data["root"]["appid"], "123")
+            self.assertEqual(data["tail"], "2")
+
+    def test_strict_json_preserves_corrupt_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(EWTError):
+                read_json(path, {}, strict=True)
+            backups = list(path.parent.glob("state.json.corrupt-*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), "{not json")
+
+    def test_store_assigns_unique_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Store(Paths(root / "config", root / "data"))
+            first = store.add_game(make_game("Game", exe="/games/game.exe"))
+            second = store.add_game(make_game("Game", exe="/games/other.exe"))
+            self.assertEqual(first, "game")
+            self.assertEqual(second, "game-2")
+
+    def test_failed_prefix_initialization_is_not_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            settings = Settings(paths)
+            store = Store(paths)
+            runner = Runner(
+                id="wine-system", name="System Wine", type="wine",
+                binary=Path("/usr/bin/wine"),
+            )
+            failed = SimpleNamespace(returncode=3, stdout="", stderr="wineboot failed")
+            with patch("elowinetool.prefixes.run_prefix_tool", return_value=failed):
+                with self.assertRaisesRegex(EWTError, "Failed to initialize prefix"):
+                    create_prefix(
+                        "Broken", store, settings, paths, [runner],
+                        path=str(root / "prefix"),
+                    )
+            self.assertEqual(store.prefixes(), {})
+            self.assertFalse((root / "prefix").exists())
+
+    def test_lutris_cache_invalidates_on_config_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            configs = home / ".local/share/lutris/games"
+            configs.mkdir(parents=True)
+            config = configs / "demo.yml"
+            config.write_text("game:\n  name: Demo\ngame_slug: demo\n", encoding="utf-8")
+            clear_launcher_caches()
+            try:
+                with patch("elowinetool.launchers.Path.home", return_value=home):
+                    self.assertEqual(_lutris_records()[0]["name"], "Demo")
+                    config.write_text("game:\n  name: Renamed\ngame_slug: demo\n", encoding="utf-8")
+                    self.assertEqual(_lutris_records()[0]["name"], "Renamed")
+            finally:
+                clear_launcher_caches()
+
+    def test_desktop_entry_uses_supported_subcommand(self):
+        from elowinetool.cli import create_desktop_entry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            paths.desktop_dir.mkdir(parents=True, exist_ok=True)
+            entry = create_desktop_entry({"id": "demo", "name": "Demo"}, paths)
+            text = entry.read_text(encoding="utf-8")
+            self.assertIn("Exec=ewt games launch demo", text)
+            self.assertIn("Name=Demo", text)
+
+
+class TestReleasePackaging(unittest.TestCase):
+    ROOT = Path(__file__).resolve().parent.parent
+
+    def test_desktop_file_is_generic(self):
+        text = (self.ROOT / "share/applications/elowinetool.desktop").read_text(encoding="utf-8")
+        self.assertIn("Exec=ewt gui", text)
+        self.assertIn("Icon=elowinetool", text)
+
+    def test_project_metadata_is_complete(self):
+        text = (self.ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        for expected in ('license = {file = "LICENSE"}', "authors = [", "classifiers = ["):
+            self.assertIn(expected, text)
+
+    def test_makefile_installs_a_normal_package(self):
+        text = (self.ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("pipx install --system-site-packages --force", text)
+        self.assertNotIn("--editable", text)
+        self.assertIn("XDG_DATA_HOME", text)
+
+    def test_docs_have_no_private_paths_or_placeholder_remote(self):
+        text = (self.ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn(str(Path.home()), text)
+        self.assertNotIn("/mnt" + os.sep + "win-c", text)
+        self.assertNotIn("github.com/<", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

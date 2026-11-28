@@ -1,0 +1,1072 @@
+"""GTK 3 desktop interface for EloWineTool."""
+
+from __future__ import annotations
+
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Callable
+
+from . import __version__
+from .catalog import filter_runners
+from .cli import Context, create_desktop_entry
+from .covers import COVER_SIZE, cover_path, ensure_covers
+from .fixes import apply_fix, load_recipes, open_recipe_in_editor, revert_fix, scan_fixes_dir
+from .games import ensure_game_prefix, import_apks, import_roms, import_steam, make_game, scan_for_games
+from .launcher import build_game_command, expected_steam_launch_options, launch, run_prefix_tool
+from .launchers import LAUNCHERS, detect_launchers, import_launchers, launch_launcher
+from .minecraft import import_minecraft
+from .models import PREFIX_TYPES, Runner
+from .prefixes import create_prefix, delete_prefix
+from .utils import (
+    EWTError,
+    describe_command,
+    now_iso,
+    set_steam_launch_options,
+    steam_is_running,
+    steam_launch_options,
+)
+
+
+def game_row(game: dict[str, Any], runner: Runner | None) -> list[str]:
+    """Build a games-list row whose first column is the stable game ID."""
+    target = game.get("exe") or game.get("rom") or game.get("apk") or "-"
+    return [
+        game["id"],
+        game["name"],
+        runner.name if runner else game.get("runner_id") or "-",
+        game.get("prefix_id") or "-",
+        target,
+        game.get("source", ""),
+    ]
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import Gtk
+    except (ImportError, ValueError) as exc:
+        print(f"GTK 3 is required for the GUI: {exc}", file=sys.stderr)
+        return 1
+    app = App()
+    app.show_all()
+    Gtk.main()
+    return 0
+
+
+class App:
+    def __init__(self) -> None:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf, GLib, Gtk
+
+        self.Gtk = Gtk
+        self.GLib = GLib
+        self.GdkPixbuf = GdkPixbuf
+        self.ctx = Context()
+        self.window = Gtk.Window(title=f"EloWineTool {__version__}")
+        self.window.set_default_size(
+            int(self.ctx.settings.get("ui.window_width", 1120)),
+            int(self.ctx.settings.get("ui.window_height", 720)),
+        )
+        self.window.connect("destroy", lambda *_: Gtk.main_quit())
+
+        self.notebook = Gtk.Notebook()
+        self.log_view = Gtk.TextView()
+        self.log_view.set_editable(False)
+        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD)
+        self.log_buffer = self.log_view.get_buffer()
+        log_scrolled = Gtk.ScrolledWindow()
+        log_scrolled.add(self.log_view)
+        log_scrolled.set_min_content_height(110)
+
+        paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        paned.pack1(self.notebook, True, False)
+        paned.pack2(log_scrolled, False, False)
+        paned.set_position(520)
+        self.window.add(paned)
+
+        self._build_home_tab()
+        self._build_games_tab()
+        self._build_launchers_tab()
+        self._build_runners_tab()
+        self._build_prefixes_tab()
+        self._build_fixes_tab()
+        self._build_settings_tab()
+
+        self.log("Ready. Use the tabs to manage launchers, runners, prefixes, fixes and games.")
+        self.refresh_all()
+        self.notebook.set_current_page(0)
+
+    # -- helpers -------------------------------------------------------
+    def show_all(self) -> None:
+        self.window.show_all()
+
+    def log(self, message: str) -> None:
+        def append() -> None:
+            end = self.log_buffer.get_end_iter()
+            self.log_buffer.insert(end, str(message) + "\n")
+            self.log_view.scroll_to_iter(self.log_buffer.get_end_iter(), 0.0, False, 0.0, 0.0)
+
+        self.GLib.idle_add(append)
+
+    def async_task(self, func: Callable[[], Any], done: Callable[[Any], None] | None = None) -> None:
+        def worker() -> None:
+            try:
+                result = func()
+            except Exception as exc:  # noqa: BLE001 - GUI must never crash on a task error
+                self.log(f"ERROR: {exc}")
+                result = None
+            if done:
+                self.GLib.idle_add(done, result)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_error(self, message: str) -> None:
+        dialog = self.Gtk.MessageDialog(
+            transient_for=self.window, flags=0,
+            message_type=self.Gtk.MessageType.ERROR,
+            buttons=self.Gtk.ButtonsType.OK, text=str(message),
+        )
+        dialog.run()
+        dialog.destroy()
+
+    def show_info(self, message: str) -> None:
+        dialog = self.Gtk.MessageDialog(
+            transient_for=self.window, flags=0,
+            message_type=self.Gtk.MessageType.INFO,
+            buttons=self.Gtk.ButtonsType.OK, text=str(message),
+        )
+        dialog.run()
+        dialog.destroy()
+
+    def button(self, label: str, callback: Callable[[Any], None]) -> Any:
+        widget = self.Gtk.Button(label=label)
+        widget.connect("clicked", callback)
+        return widget
+
+    def make_tree(self, columns: list[str], types: list[type]) -> tuple[Any, Any]:
+        store = self.Gtk.ListStore(*types)
+        view = self.Gtk.TreeView(model=store)
+        for index, title in enumerate(columns):
+            renderer = self.Gtk.CellRendererText()
+            view.append_column(self.Gtk.TreeViewColumn(title, renderer, text=index))
+        return store, view
+
+    def selected(self, tree: Any) -> Any | None:
+        model, iterator = tree.get_selection().get_selected()
+        if iterator is None:
+            return None
+        return model[iterator]
+
+    def choice_combo(self, options: list[tuple[str, str]], active: str | None = None) -> Any:
+        combo = self.Gtk.ComboBoxText()
+        for value, label in options:
+            combo.append(value, label)
+        if active and any(value == active for value, _ in options):
+            combo.set_active_id(active)
+        elif options:
+            combo.set_active(0)
+        return combo
+
+    def runner_options(self, kinds: set[str] | None = None) -> list[tuple[str, str]]:
+        return [
+            (runner.id, f"{runner.type_label}: {runner.display_name}")
+            for runner in self.ctx.runners
+            if runner.installed and runner.enabled and (kinds is None or runner.type in kinds)
+        ]
+
+    def refresh_all(self) -> None:
+        self.refresh_home()
+        self.refresh_games()
+        self.refresh_launchers()
+        self.refresh_runners()
+        self.refresh_prefixes()
+        self.refresh_fixes()
+        self.refresh_settings()
+
+    # -- Home ----------------------------------------------------------
+    def _build_home_tab(self) -> None:
+        Gtk = self.Gtk
+        GdkPixbuf = self.GdkPixbuf
+        # Store: stable game ID, name, cover pixbuf.
+        self.home_store = Gtk.ListStore(str, str, GdkPixbuf.Pixbuf.__gtype__)
+        view = Gtk.IconView(model=self.home_store)
+        view.set_pixbuf_column(2)
+        view.set_text_column(1)
+        view.set_item_width(COVER_SIZE[0] + 20)
+        view.set_spacing(10)
+        view.set_row_spacing(12)
+        view.set_margin(14)
+        view.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        view.connect("item-activated", self.on_home_activate)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(view)
+        self.home_view = view
+
+        placeholder = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, *COVER_SIZE)
+        placeholder.fill(0x303030FF)
+        self.home_placeholder = placeholder
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_border_width(8)
+        box.pack_start(Gtk.Label(label="Double-click a cover to launch a game", xalign=0.0), False, False, 0)
+        box.pack_start(scrolled, True, True, 0)
+        self.notebook.append_page(box, Gtk.Label(label="Home"))
+
+    def _cover_pixbuf(self, path: Path | None) -> Any | None:
+        if not path:
+            return None
+        try:
+            return self.GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                str(path), COVER_SIZE[0], COVER_SIZE[1], True
+            )
+        except Exception:  # noqa: BLE001 - a bad image should not break the grid
+            return None
+
+    def refresh_home(self) -> None:
+        self.home_store.clear()
+        pending: list[dict[str, Any]] = []
+        for game in self.ctx.store.games().values():
+            path = cover_path(game, self.ctx.paths)
+            self.home_store.append([
+                game["id"], game["name"], self._cover_pixbuf(path) or self.home_placeholder,
+            ])
+            if not path:
+                pending.append(game)
+        if not pending:
+            return
+
+        def task() -> dict[str, Path | None]:
+            return ensure_covers(pending, self.ctx.paths)
+
+        def done(results: dict[str, Path | None] | None) -> None:
+            for game_id, path in (results or {}).items():
+                pixbuf = self._cover_pixbuf(path)
+                if not pixbuf:
+                    continue
+                for row in self.home_store:
+                    if row[0] == game_id:
+                        row[2] = pixbuf
+                        break
+
+        self.async_task(task, done)
+
+    def on_home_activate(self, _view: Any, path: Any) -> None:
+        row = self.home_store[path]
+        self.launch_game_id(str(row[0]))
+
+    # -- Games ---------------------------------------------------------
+    def _build_games_tab(self) -> None:
+        Gtk = self.Gtk
+        # Column 0 holds the stable game ID; keep it hidden so handlers never
+        # confuse a display name with a lookup key.
+        self.games_store, games_view = self.make_tree(
+            ["ID", "Name", "Runner", "Prefix", "Target", "Source"],
+            [str, str, str, str, str, str],
+        )
+        games_view.get_column(0).set_visible(False)
+        games_view.connect("row-activated", lambda *_: self.on_launch_game(None))
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(games_view)
+        self.games_view = games_view
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_border_width(8)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, callback in (
+            ("Add", self.on_add_game), ("Edit", self.on_edit_game), ("Launch", self.on_launch_game),
+            ("Desktop entry", self.on_desktop_entry), ("Remove", self.on_remove_game),
+        ):
+            toolbar.pack_start(self.button(label, callback), False, False, 0)
+        box.pack_start(toolbar, False, False, 0)
+        box.pack_start(scrolled, True, True, 0)
+        self.notebook.append_page(box, Gtk.Label(label="Games"))
+
+    def refresh_games(self) -> None:
+        self.games_store.clear()
+        for game in self.ctx.store.games().values():
+            runner = next((r for r in self.ctx.runners if r.id == game.get("runner_id")), None)
+            self.games_store.append(game_row(game, runner))
+
+    def _game_dialog(self, game: dict[str, Any] | None = None) -> Any:
+        Gtk = self.Gtk
+        dialog = Gtk.Dialog(title="Game", transient_for=self.window, modal=True)
+        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OK, Gtk.ResponseType.OK)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
+        dialog.get_content_area().add(grid)
+        row = 0
+
+        def labeled(label: str, widget: Any) -> None:
+            nonlocal row
+            grid.attach(Gtk.Label(label=label, xalign=1.0), 0, row, 1, 1)
+            grid.attach(widget, 1, row, 1, 1)
+            row += 1
+
+        name = Gtk.Entry(text=game["name"] if game else "")
+        labeled("Name", name)
+        current_kind = "apk" if game and game.get("apk") else "rom" if game and game.get("rom") else "exe"
+        kind = self.choice_combo([("exe", "Windows executable"), ("rom", "RetroArch ROM"), ("apk", "Android APK (Waydroid/Lepton)")], current_kind)
+        labeled("Type", kind)
+
+        path_button = Gtk.FileChooserButton(title="Select file", action=Gtk.FileChooserAction.OPEN)
+        file_filter = Gtk.FileFilter()
+        file_filter.add_pattern("*")
+        path_button.set_filter(file_filter)
+        if game:
+            current = game.get("exe") or game.get("rom") or game.get("apk")
+            if current:
+                path_button.set_filename(current)
+        labeled("File", path_button)
+        runner = self.choice_combo(self.runner_options(), game.get("runner_id") if game else None)
+        labeled("Runner", runner)
+        args = Gtk.Entry(text=game.get("args", "") if game else "")
+        labeled("Arguments", args)
+        workdir = Gtk.FileChooserButton(title="Working directory", action=Gtk.FileChooserAction.SELECT_FOLDER)
+        if game and game.get("workdir"):
+            workdir.set_filename(game["workdir"])
+        labeled("Working dir", workdir)
+        core = self.choice_combo(
+            [("", "(auto)")] + [(c["id"], f"{c['name']} - {c['system']}") for r in self.ctx.runners if r.type == "retroarch" for c in r.cores],
+            game.get("core_id") if game else None,
+        )
+        labeled("RetroArch core", core)
+        dialog.show_all()
+        result = dialog.run()
+        values = {
+            "name": name.get_text().strip(),
+            "path": path_button.get_filename(),
+            "runner_id": runner.get_active_id(),
+            "args": args.get_text(),
+            "workdir": workdir.get_filename() or "",
+            "core_id": core.get_active_id() or None,
+            "kind": kind.get_active_id() or "exe",
+        }
+        dialog.destroy()
+        return result, values
+
+    def _save_game(self, values: dict[str, Any], game: dict[str, Any] | None = None) -> None:
+        if not values["name"] or not values["path"]:
+            raise EWTError("Name and file are required")
+        kind = values.get("kind", "exe")
+        if Path(values["path"]).suffix.lower() == ".apk":
+            kind = "apk"
+        field = {"exe": "exe", "rom": "rom", "apk": "apk"}[kind]
+        changes = {key: None for key in ("exe", "rom", "apk") if key != field}
+        changes.update({
+            "name": values["name"],
+            field: values["path"],
+            "runner_id": values["runner_id"],
+            "args": values["args"],
+            "workdir": values["workdir"],
+            "core_id": values["core_id"],
+        })
+        if game:
+            self.ctx.store.update_game(game["id"], changes)
+            self.log(f"Updated game {game['name']}")
+        else:
+            self.ctx.store.add_game(make_game(**changes))
+            self.log(f"Added game {values['name']}")
+        self.refresh_games()
+
+    def on_add_game(self, _widget: Any = None) -> None:
+        result, values = self._game_dialog()
+        if result == self.Gtk.ResponseType.OK:
+            try:
+                self._save_game(values)
+            except EWTError as exc:
+                self.show_error(exc)
+
+    def on_edit_game(self, _widget: Any = None) -> None:
+        row = self.selected(self.games_view)
+        if not row:
+            return
+        game = self.ctx.store.get_game(row[0])
+        if not game:
+            return
+        result, values = self._game_dialog(game)
+        if result == self.Gtk.ResponseType.OK:
+            try:
+                self._save_game(values, game)
+            except EWTError as exc:
+                self.show_error(exc)
+
+    def on_remove_game(self, _widget: Any = None) -> None:
+        row = self.selected(self.games_view)
+        if not row:
+            return
+        game = self.ctx.store.get_game(row[0])
+        name = game["name"] if game else row[0]
+        self.ctx.store.remove_game(row[0])
+        self.log(f"Removed game {name}")
+        self.refresh_games()
+
+    def on_launch_game(self, _widget: Any = None) -> None:
+        row = self.selected(self.games_view)
+        if row:
+            self.launch_game_id(str(row[0]))
+
+    def launch_game_id(self, game_id: str) -> None:
+        game = self.ctx.store.get_game(game_id)
+        if not game:
+            return
+        runner = next((r for r in self.ctx.runners if r.id == game.get("runner_id")), None)
+        if not runner:
+            self.show_error("No runner configured for this game")
+            return
+        if not runner.installed:
+            self.show_error(f"Runner {runner.name} {runner.version} is not installed")
+            return
+        prefix = self.ctx.store.get_prefix(game["prefix_id"]) if game.get("prefix_id") else None
+        # Launcher handoffs own their Wine/Proton prefix; do not create a stray
+        # EloWineTool prefix just to satisfy a Wine runner choice.
+        if (
+            runner.type in PREFIX_TYPES | {"lepton"}
+            and not prefix
+            and not game.get("launch_command")
+            and not game.get("launch_via_steam")
+        ):
+            prefix = ensure_game_prefix(game, self.ctx.store, self.ctx.settings, self.ctx.runners)
+
+        def task() -> None:
+            argv, env, cwd = build_game_command(game, runner, prefix, self.ctx.settings, self.ctx.tools)
+            self.log("Launch: " + describe_command(argv, env))
+            launch(game, runner, prefix, self.ctx.settings, self.ctx.paths, self.ctx.tools, wait=False, log_callback=self.log)
+
+        self.async_task(task)
+        self.ctx.store.update_game(game["id"], {"last_launched": now_iso()})
+
+    def on_desktop_entry(self, _widget: Any = None) -> None:
+        row = self.selected(self.games_view)
+        if not row:
+            return
+        game = self.ctx.store.get_game(row[0])
+        if game:
+            path = create_desktop_entry(game, self.ctx.paths)
+            self.log(f"Desktop entry: {path}")
+
+    def on_import_steam(self, _widget: Any = None) -> None:
+        def task() -> None:
+            created, updated = import_steam(self.ctx.store, self.ctx.settings, self.ctx.runners)
+            self.log(f"Steam import: {created} new, {updated} updated")
+            self.GLib.idle_add(self.refresh_games)
+
+        self.async_task(task)
+
+    def _directory_dialog(self, title: str) -> str | None:
+        dialog = self.Gtk.FileChooserDialog(
+            title=title, transient_for=self.window, action=self.Gtk.FileChooserAction.SELECT_FOLDER,
+        )
+        dialog.add_buttons(self.Gtk.STOCK_CANCEL, self.Gtk.ResponseType.CANCEL, self.Gtk.STOCK_OPEN, self.Gtk.ResponseType.OK)
+        result = dialog.run()
+        path = dialog.get_filename()
+        dialog.destroy()
+        return path if result == self.Gtk.ResponseType.OK else None
+
+    def on_scan_folder(self, _widget: Any = None) -> None:
+        path = self._directory_dialog("Scan folder for Windows games")
+        if not path:
+            return
+
+        def task() -> None:
+            count = scan_for_games(path, self.ctx.store, self.ctx.settings, self.ctx.runners)
+            self.log(f"Added {count} games from {path}")
+            self.GLib.idle_add(self.refresh_games)
+
+        self.async_task(task)
+
+    def on_import_roms(self, _widget: Any = None) -> None:
+        path = self._directory_dialog("Import ROMs from folder")
+        if not path:
+            return
+
+        def task() -> None:
+            count = import_roms(self.ctx.store, self.ctx.settings, self.ctx.runners, [path])
+            self.log(f"Added {count} ROMs")
+            self.GLib.idle_add(self.refresh_games)
+
+        self.async_task(task)
+
+    def on_import_apks(self, _widget: Any = None) -> None:
+        path = self._directory_dialog("Import Android APKs from folder")
+        if not path:
+            return
+
+        def task() -> None:
+            count = import_apks(self.ctx.store, self.ctx.settings, self.ctx.runners, [path])
+            self.log(f"Added {count} Android games")
+            self.GLib.idle_add(self.refresh_games)
+
+        self.async_task(task)
+
+    def on_import_launchers(self, _widget: Any = None) -> None:
+        def task() -> None:
+            counts = import_launchers(self.ctx.store, self.ctx.runners)
+            detail = ", ".join(f"{name}={count}" for name, count in counts.items())
+            self.log(f"Launcher import: {sum(counts.values())} game(s). {detail}")
+            self.GLib.idle_add(self.refresh_games)
+
+        self.async_task(task)
+
+    def on_import_minecraft(self, _widget: Any = None) -> None:
+        def task() -> None:
+            created, updated = import_minecraft(self.ctx.store, self.ctx.settings, self.ctx.runners)
+            self.log(f"Minecraft import: {created} new, {updated} updated")
+            self.GLib.idle_add(self.refresh_games)
+
+        self.async_task(task)
+
+    # -- Launchers -----------------------------------------------------
+    def _build_launchers_tab(self) -> None:
+        Gtk = self.Gtk
+        self.launchers: list[Any] = []
+        self.launchers_store, launchers_view = self.make_tree(
+            ["ID", "Name", "Kind", "Source", "Version", "Command", "Path"],
+            [str, str, str, str, str, str, str],
+        )
+        launchers_view.get_column(0).set_visible(False)
+        launchers_view.connect("row-activated", lambda *_: self.on_launch_launcher(None))
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(launchers_view)
+        self.launchers_view = launchers_view
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_border_width(8)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, callback in (
+            ("Refresh", self.on_refresh_launchers), ("Launch", self.on_launch_launcher),
+            ("Details", self.on_launcher_info), ("Import games", self.on_import_launcher_games),
+        ):
+            toolbar.pack_start(self.button(label, callback), False, False, 0)
+        box.pack_start(toolbar, False, False, 0)
+        box.pack_start(scrolled, True, True, 0)
+        self.notebook.append_page(box, Gtk.Label(label="Launchers"))
+
+    def refresh_launchers(self) -> None:
+        self.launchers = detect_launchers(self.ctx.tools)
+        self.launchers_store.clear()
+        for launcher in self.launchers:
+            self.launchers_store.append([
+                launcher.id, launcher.name, launcher.kind, launcher.source,
+                launcher.version or "-", launcher.command_text, str(launcher.path or "-"),
+            ])
+
+    def _selected_launcher(self) -> Any | None:
+        row = self.selected(self.launchers_view)
+        if not row:
+            return None
+        return next((item for item in self.launchers if item.id == row[0]), None)
+
+    def on_refresh_launchers(self, _widget: Any = None) -> None:
+        def task() -> None:
+            self.ctx._tools = None
+            self.log("Launcher scan complete")
+            self.GLib.idle_add(self.refresh_launchers)
+
+        self.async_task(task)
+
+    def on_launch_launcher(self, _widget: Any = None) -> None:
+        launcher = self._selected_launcher()
+        if not launcher:
+            return
+        self.log("Launch: " + launcher.command_text)
+
+        def task() -> None:
+            proc = launch_launcher(launcher)
+            if proc:
+                self.log(f"Launched {launcher.name} (PID {proc.pid})")
+
+        self.async_task(task)
+
+    def on_launcher_info(self, _widget: Any = None) -> None:
+        launcher = self._selected_launcher()
+        if not launcher:
+            return
+        self.show_info("\n".join([
+            f"Name: {launcher.name} ({launcher.id})",
+            f"Kind: {launcher.kind}  Source: {launcher.source}",
+            f"Version: {launcher.version or '-'}",
+            f"Command: {launcher.command_text}",
+            f"Path: {launcher.path or '-'}",
+            "",
+            launcher.details,
+        ]))
+
+    def on_import_launcher_games(self, _widget: Any = None) -> None:
+        launcher = self._selected_launcher()
+        if not launcher:
+            return
+        source = launcher.id if launcher.id in LAUNCHERS else launcher.source
+        if source not in LAUNCHERS:
+            self.show_info(f"No game importer is available for {launcher.name}.")
+            return
+
+        def task() -> None:
+            counts = import_launchers(self.ctx.store, self.ctx.runners, [source])
+            self.log(f"Launcher import ({source}): {counts.get(source, 0)} game(s)")
+            self.GLib.idle_add(self.refresh_games)
+
+        self.async_task(task)
+
+    # -- Runners -------------------------------------------------------
+    def _build_runners_tab(self) -> None:
+        Gtk = self.Gtk
+        # Column 0 holds the stable runner ID so catalog versions with the
+        # same name/type can still be selected unambiguously.
+        self.runners_store, runners_view = self.make_tree(
+            ["ID", "Type", "Name", "Version", "Status", "Enabled", "Path"],
+            [str, str, str, str, str, str, str],
+        )
+        runners_view.get_column(0).set_visible(False)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(runners_view)
+        self.runners_view = runners_view
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_border_width(8)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        toolbar.pack_start(self.button("Refresh discovery", self.on_refresh_runners), False, False, 0)
+        toolbar.pack_start(self.button("Enable / disable", self.on_toggle_runner), False, False, 0)
+        toolbar.pack_start(self.button("Details", self.on_runner_info), False, False, 0)
+        self.runners_installed_filter = Gtk.CheckButton(label="Show only installed")
+        self.runners_recommended_filter = Gtk.CheckButton(label="Show only recommended")
+        for checkbox in (self.runners_installed_filter, self.runners_recommended_filter):
+            checkbox.connect("toggled", self.on_runner_filter_changed)
+            toolbar.pack_start(checkbox, False, False, 0)
+        box.pack_start(toolbar, False, False, 0)
+        box.pack_start(scrolled, True, True, 0)
+        self.notebook.append_page(box, Gtk.Label(label="Runners"))
+
+    def refresh_runners(self) -> None:
+        runners = filter_runners(
+            self.ctx.runners,
+            installed_only=self.runners_installed_filter.get_active(),
+            recommended_only=self.runners_recommended_filter.get_active(),
+        )
+        self.runners_store.clear()
+        for runner in runners:
+            self.runners_store.append([
+                runner.id, runner.type_label, runner.name, runner.version,
+                runner.status_label, "yes" if runner.enabled else "no", str(runner.binary),
+            ])
+
+    def on_runner_filter_changed(self, _widget: Any = None) -> None:
+        self.refresh_runners()
+
+    def on_refresh_runners(self, _widget: Any = None) -> None:
+        def task() -> None:
+            self.ctx._runners = self.ctx.discovery.scan()
+            self.ctx._tools = None
+            installed = sum(1 for runner in self.ctx.runners if runner.installed)
+            uninstalled = len(self.ctx.runners) - installed
+            self.log(f"Found {installed} installed runners; {uninstalled} catalog versions are uninstalled")
+            self.GLib.idle_add(self.refresh_runners)
+            self.GLib.idle_add(self.refresh_settings)
+
+        self.async_task(task)
+
+    def on_toggle_runner(self, _widget: Any = None) -> None:
+        row = self.selected(self.runners_view)
+        if not row:
+            return
+        runner = next((r for r in self.ctx.runners if r.id == row[0]), None)
+        if not runner:
+            return
+        if not runner.installed:
+            self.show_error(f"{runner.name} {runner.version} is not installed")
+            return
+        disabled = set(self.ctx.settings.get("disabled_runners", []) or [])
+        if runner.enabled:
+            disabled.add(runner.id)
+            runner.enabled = False
+        else:
+            disabled.discard(runner.id)
+            runner.enabled = True
+        self.ctx.settings.set("disabled_runners", sorted(disabled))
+        self.ctx.settings.save()
+        self.refresh_runners()
+
+    def on_runner_info(self, _widget: Any = None) -> None:
+        row = self.selected(self.runners_view)
+        if not row:
+            return
+        runner = next((r for r in self.ctx.runners if r.id == row[0]), None)
+        if runner:
+            text = "\n".join(f"{key}: {value}" for key, value in runner.to_dict().items() if key != "cores")
+            if runner.cores:
+                text += f"\ncores: {', '.join(c['name'] for c in runner.cores)}"
+            self.show_info(text)
+
+    # -- Prefixes ------------------------------------------------------
+    def _build_prefixes_tab(self) -> None:
+        Gtk = self.Gtk
+        self.prefixes_store, prefixes_view = self.make_tree(
+            ["Name", "Arch", "Runner", "Path"], [str, str, str, str],
+        )
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(prefixes_view)
+        self.prefixes_view = prefixes_view
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_border_width(8)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, callback in (
+            ("Create", self.on_create_prefix), ("Delete", self.on_delete_prefix),
+            ("winecfg", self.on_prefix_tool("winecfg")),
+            ("regedit", self.on_prefix_tool("regedit")),
+            ("winetricks", self.on_prefix_winetricks),
+            ("Repair", self.on_prefix_tool("repair")),
+        ):
+            toolbar.pack_start(self.button(label, callback), False, False, 0)
+        box.pack_start(toolbar, False, False, 0)
+        box.pack_start(scrolled, True, True, 0)
+        self.notebook.append_page(box, Gtk.Label(label="Prefixes"))
+
+    def refresh_prefixes(self) -> None:
+        self.prefixes_store.clear()
+        for prefix in self.ctx.store.prefixes().values():
+            runner = next((r for r in self.ctx.runners if r.id == prefix.get("runner_id")), None)
+            self.prefixes_store.append([
+                prefix["name"], prefix.get("arch", ""), runner.name if runner else prefix.get("runner_id") or "-",
+                prefix["path"],
+            ])
+
+    def _selected_prefix(self) -> dict[str, Any] | None:
+        row = self.selected(self.prefixes_view)
+        if not row:
+            return None
+        return next((p for p in self.ctx.store.prefixes().values() if p["name"] == row[0] and p["path"] == row[3]), None)
+
+    def on_create_prefix(self, _widget: Any = None) -> None:
+        Gtk = self.Gtk
+        dialog = Gtk.Dialog(title="Create prefix", transient_for=self.window, modal=True)
+        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OK, Gtk.ResponseType.OK)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
+        dialog.get_content_area().add(grid)
+        name = Gtk.Entry()
+        arch = self.choice_combo([("win64", "win64"), ("win32", "win32")], "win64")
+        runner = self.choice_combo(self.runner_options(PREFIX_TYPES))
+        grid.attach(Gtk.Label(label="Name", xalign=1.0), 0, 0, 1, 1); grid.attach(name, 1, 0, 1, 1)
+        grid.attach(Gtk.Label(label="Architecture", xalign=1.0), 0, 1, 1, 1); grid.attach(arch, 1, 1, 1, 1)
+        grid.attach(Gtk.Label(label="Runner", xalign=1.0), 0, 2, 1, 1); grid.attach(runner, 1, 2, 1, 1)
+        dialog.show_all()
+        result = dialog.run()
+        values = (name.get_text().strip(), arch.get_active_id(), runner.get_active_id())
+        dialog.destroy()
+        if result != Gtk.ResponseType.OK or not values[0]:
+            return
+
+        def task() -> None:
+            prefix = create_prefix(values[0], self.ctx.store, self.ctx.settings, self.ctx.paths, self.ctx.runners, runner_id=values[2], arch=values[1] or "win64")
+            self.log(f"Created prefix {prefix['name']} at {prefix['path']}")
+            self.GLib.idle_add(self.refresh_prefixes)
+
+        self.async_task(task)
+
+    def on_delete_prefix(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
+            return
+        dialog = self.Gtk.MessageDialog(
+            transient_for=self.window, flags=0, message_type=self.Gtk.MessageType.QUESTION,
+            buttons=self.Gtk.ButtonsType.YES_NO,
+            text=f"Delete prefix {prefix['name']} and its files?",
+        )
+        if dialog.run() == self.Gtk.ResponseType.YES:
+            delete_prefix(prefix["id"], self.ctx.store, remove_files=True)
+            self.log(f"Deleted prefix {prefix['name']}")
+            self.refresh_prefixes()
+        dialog.destroy()
+
+    def on_prefix_tool(self, tool: str) -> Callable[[Any], None]:
+        def handler(_widget: Any) -> None:
+            prefix = self._selected_prefix()
+            if not prefix:
+                return
+            runner = next((r for r in self.ctx.runners if r.id == prefix.get("runner_id")), None)
+            if not runner:
+                self.show_error("Prefix runner not available")
+                return
+            args = ["-u"] if tool == "repair" else []
+
+            def task() -> None:
+                proc = run_prefix_tool(runner, prefix, "wineboot" if tool == "repair" else tool, args, self.ctx.settings, self.ctx.tools)
+                self.log(f"{tool} exited with {proc.returncode}")
+                if proc.stderr:
+                    self.log(proc.stderr.strip())
+
+            self.async_task(task)
+
+        return handler
+
+    def on_prefix_winetricks(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
+            return
+        dialog = self.Gtk.Dialog(title="winetricks verbs", transient_for=self.window, modal=True)
+        dialog.add_buttons(self.Gtk.STOCK_CANCEL, self.Gtk.ResponseType.CANCEL, self.Gtk.STOCK_OK, self.Gtk.ResponseType.OK)
+        entry = self.Gtk.Entry()
+        dialog.get_content_area().add(self.Gtk.Label(label="Verbs (space separated)", xalign=1.0))
+        dialog.get_content_area().add(entry)
+        dialog.show_all()
+        result = dialog.run()
+        text = entry.get_text().strip()
+        dialog.destroy()
+        if result != self.Gtk.ResponseType.OK or not text:
+            return
+        runner = next((r for r in self.ctx.runners if r.id == prefix.get("runner_id")), None)
+        if not runner:
+            return
+
+        def task() -> None:
+            proc = run_prefix_tool(runner, prefix, "winetricks", text.split(), self.ctx.settings, self.ctx.tools, timeout=900)
+            self.log(f"winetricks exited with {proc.returncode}")
+            self.log((proc.stdout or "") + (proc.stderr or ""))
+
+        self.async_task(task)
+
+    # -- Fixes ---------------------------------------------------------
+    def _build_fixes_tab(self) -> None:
+        Gtk = self.Gtk
+        self.fixes_store, fixes_view = self.make_tree(
+            ["Name", "Kind", "Target", "Ready", "Reviewed"], [str, str, str, str, str],
+        )
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(fixes_view)
+        self.fixes_view = fixes_view
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_border_width(8)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, callback in (
+            ("Scan fixes", self.on_scan_fixes), ("Apply", self.on_apply_fix),
+            ("Revert last", self.on_revert_fix), ("Mark reviewed", self.on_review_fix),
+            ("Edit recipe", self.on_edit_recipe), ("Details", self.on_fix_info),
+        ):
+            toolbar.pack_start(self.button(label, callback), False, False, 0)
+        box.pack_start(toolbar, False, False, 0)
+        box.pack_start(scrolled, True, True, 0)
+        self.notebook.append_page(box, Gtk.Label(label="Fixes"))
+
+    def refresh_fixes(self) -> None:
+        self.fixes_store.clear()
+        for recipe in load_recipes(self.ctx.paths):
+            self.fixes_store.append([
+                recipe.name, recipe.kind, recipe.target,
+                "yes" if recipe.ready else "no", "yes" if recipe.reviewed else "no",
+            ])
+
+    def _selected_fix(self, row: Any) -> Any | None:
+        if not row:
+            return None
+        return next((r for r in load_recipes(self.ctx.paths) if r.name == row[0]), None)
+
+    def on_scan_fixes(self, _widget: Any = None) -> None:
+        def task() -> None:
+            created, updated = scan_fixes_dir(self.ctx.settings.get("fixes_dir"), self.ctx.paths)
+            self.log(f"Fix scan: {created} new, {updated} updated")
+            self.GLib.idle_add(self.refresh_fixes)
+
+        self.async_task(task)
+
+    def on_review_fix(self, _widget: Any = None) -> None:
+        recipe = self._selected_fix(self.selected(self.fixes_view))
+        if not recipe:
+            return
+        from .fixes import save_recipe
+
+        recipe.reviewed = True
+        recipe.enabled = True
+        save_recipe(self.ctx.paths, recipe)
+        self.log(f"Marked {recipe.name} as reviewed")
+        self.refresh_fixes()
+
+    def on_edit_recipe(self, _widget: Any = None) -> None:
+        recipe = self._selected_fix(self.selected(self.fixes_view))
+        if recipe:
+            try:
+                open_recipe_in_editor(self.ctx.paths, recipe.id)
+            except EWTError as exc:
+                self.show_error(exc)
+
+    def on_fix_info(self, _widget: Any = None) -> None:
+        recipe = self._selected_fix(self.selected(self.fixes_view))
+        if not recipe:
+            return
+        text = "\n".join([
+            f"{recipe.name} ({recipe.id})",
+            f"Kind: {recipe.kind}  Target: {recipe.target}",
+            f"Source: {recipe.source}",
+            "",
+            recipe.description,
+            "",
+            "Actions:",
+            *[f"  {a.get('type')}: {a.get('source') or a.get('file') or a.get('text', '')}" for a in recipe.actions],
+            "",
+            recipe.notes,
+        ])
+        self.show_info(text)
+
+    def on_apply_fix(self, _widget: Any = None) -> None:
+        recipe = self._selected_fix(self.selected(self.fixes_view))
+        if not recipe:
+            return
+        Gtk = self.Gtk
+        dialog = Gtk.Dialog(title=f"Apply {recipe.name}", transient_for=self.window, modal=True)
+        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OK, Gtk.ResponseType.OK)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
+        dialog.get_content_area().add(grid)
+        games = [("", "(none)")] + [(g["id"], g["name"]) for g in self.ctx.store.games().values()]
+        prefixes = [("", "(none)")] + [(p["id"], p["name"]) for p in self.ctx.store.prefixes().values()]
+        game_combo = self.choice_combo(games)
+        prefix_combo = self.choice_combo(prefixes)
+        runner_combo = self.choice_combo(self.runner_options(PREFIX_TYPES))
+        grid.attach(Gtk.Label(label="Game", xalign=1.0), 0, 0, 1, 1); grid.attach(game_combo, 1, 0, 1, 1)
+        grid.attach(Gtk.Label(label="Prefix", xalign=1.0), 0, 1, 1, 1); grid.attach(prefix_combo, 1, 1, 1, 1)
+        grid.attach(Gtk.Label(label="Runner", xalign=1.0), 0, 2, 1, 1); grid.attach(runner_combo, 1, 2, 1, 1)
+        dialog.show_all()
+        result = dialog.run()
+        values = (game_combo.get_active_id(), prefix_combo.get_active_id(), runner_combo.get_active_id())
+        dialog.destroy()
+        if result != Gtk.ResponseType.OK:
+            return
+        game = self.ctx.store.get_game(values[0]) if values[0] else None
+        prefix = self.ctx.store.get_prefix(values[1]) if values[1] else None
+        if game and not prefix and recipe.target != "game":
+            prefix = ensure_game_prefix(game, self.ctx.store, self.ctx.settings, self.ctx.runners)
+        runner = next((r for r in self.ctx.runners if r.id == values[2]), None)
+        if not runner:
+            return
+
+        def task() -> None:
+            apply_fix(recipe, game, prefix, runner, self.ctx.settings, self.ctx.paths, self.ctx.store, self.ctx.tools, log=self.log)
+            self.log(f"Applied {recipe.name}")
+
+        self.async_task(task)
+
+    def on_revert_fix(self, _widget: Any = None) -> None:
+        applications = self.ctx.store.applications()
+        if not applications:
+            self.show_info("No fixes have been applied")
+            return
+        last = applications[-1]
+        dialog = self.Gtk.MessageDialog(
+            transient_for=self.window, flags=0, message_type=self.Gtk.MessageType.QUESTION,
+            buttons=self.Gtk.ButtonsType.YES_NO,
+            text=f"Revert last applied fix: {last.get('fix_name')}?",
+        )
+        if dialog.run() == self.Gtk.ResponseType.YES:
+            revert_fix(len(applications) - 1, self.ctx.store, log=self.log)
+            self.log("Reverted last fix")
+        dialog.destroy()
+
+    # -- Settings ------------------------------------------------------
+    def _build_settings_tab(self) -> None:
+        Gtk = self.Gtk
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
+        self.settings_widgets: dict[str, Any] = {}
+
+        def add_row(index: int, label: str, widget: Any, key: str) -> None:
+            grid.attach(Gtk.Label(label=label, xalign=1.0), 0, index, 1, 1)
+            grid.attach(widget, 1, index, 1, 1)
+            self.settings_widgets[key] = widget
+
+        add_row(0, "Fixes folder", Gtk.Entry(), "fixes_dir")
+        add_row(1, "Prefixes folder", Gtk.Entry(), "prefixes_dir")
+        add_row(2, "Default runner", Gtk.ComboBoxText(), "default_runner_id")
+        toggles = (
+            ("gamemode", "Use GameMode by default"),
+            ("mangohud", "Use MangoHud by default"),
+            ("vkbasalt", "Use vkBasalt by default"),
+            ("gamescope", "Use Gamescope by default"),
+            ("umu", "Use UMU for Proton launches"),
+        )
+        for index, (key, label) in enumerate(toggles, start=3):
+            add_row(index, "", Gtk.CheckButton(label=label), key)
+        add_row(len(toggles) + 3, "Gamescope arguments", Gtk.Entry(), "gamescope_args")
+        save = self.button("Save settings", self.on_save_settings)
+        grid.attach(save, 1, len(toggles) + 4, 1, 1)
+        box.pack_start(grid, False, False, 0)
+
+        box.pack_start(Gtk.Label(label="Library import", xalign=0.0), False, False, 0)
+        imports = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, callback in (
+            ("Import Steam", self.on_import_steam),
+            ("Scan folder", self.on_scan_folder),
+            ("Import ROMs", self.on_import_roms),
+            ("Import APKs", self.on_import_apks),
+            ("Import launchers", self.on_import_launchers),
+            ("Import Minecraft", self.on_import_minecraft),
+        ):
+            imports.pack_start(self.button(label, callback), False, False, 0)
+        box.pack_start(imports, False, False, 0)
+
+        box.pack_start(Gtk.Label(label="Steam launch options", xalign=0.0), False, False, 0)
+        steam_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        steam_box.pack_start(
+            self.button("Sync Steam launch options", self.on_sync_steam_launch_options),
+            False, False, 0,
+        )
+        box.pack_start(steam_box, False, False, 0)
+        self.notebook.append_page(box, Gtk.Label(label="Settings"))
+
+    def refresh_settings(self) -> None:
+        widgets = self.settings_widgets
+        widgets["fixes_dir"].set_text(str(self.ctx.settings.get("fixes_dir", "")))
+        widgets["prefixes_dir"].set_text(str(self.ctx.settings.get("prefixes_dir", "")))
+        combo = widgets["default_runner_id"]
+        combo.remove_all()
+        combo.append("", "(auto)")
+        for runner_id, label in self.runner_options():
+            combo.append(runner_id, label)
+        combo.set_active_id(str(self.ctx.settings.get("default_runner_id") or ""))
+        for key in ("gamemode", "mangohud", "vkbasalt", "gamescope", "umu"):
+            widgets[key].set_active(bool(self.ctx.settings.get(f"preferences.{key}")))
+        widgets["gamescope_args"].set_text(str(self.ctx.settings.get("preferences.gamescope_args", "")))
+
+    def on_save_settings(self, _widget: Any = None) -> None:
+        widgets = self.settings_widgets
+        self.ctx.settings.set("fixes_dir", widgets["fixes_dir"].get_text().strip())
+        self.ctx.settings.set("prefixes_dir", widgets["prefixes_dir"].get_text().strip())
+        runner = widgets["default_runner_id"].get_active_id()
+        self.ctx.settings.set("default_runner_id", runner or None)
+        for key in ("gamemode", "mangohud", "vkbasalt", "gamescope", "umu"):
+            self.ctx.settings.set(f"preferences.{key}", widgets[key].get_active())
+        self.ctx.settings.set("preferences.gamescope_args", widgets["gamescope_args"].get_text().strip())
+        self.ctx.settings.save()
+        self.log("Settings saved")
+
+    def on_sync_steam_launch_options(self, _widget: Any = None) -> None:
+        if steam_is_running():
+            self.show_error("Fully exit Steam before syncing Launch Options")
+            return
+
+        def task() -> None:
+            current = steam_launch_options()
+            updated: list[str] = []
+            missing: list[str] = []
+            for game in self.ctx.store.games().values():
+                appid = str(game.get("steam_appid") or "")
+                if not appid or appid == "0":
+                    continue
+                existing = current.get(appid, "")
+                expected = expected_steam_launch_options(game, self.ctx.settings, existing)
+                if expected == existing:
+                    continue
+                files = set_steam_launch_options(appid, expected)
+                if files:
+                    current[appid] = expected
+                    updated.append(game["name"])
+                else:
+                    missing.append(game["name"])
+            if updated:
+                self.log("Synced Steam Launch Options for " + ", ".join(updated))
+            if missing:
+                self.log("No Steam config found for " + ", ".join(missing))
+            if not updated and not missing:
+                self.log("All Steam Launch Options already match EloWineTool settings")
+
+        self.async_task(task)

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=EloWineTool
+GenericName=Universal Game Launcher
+Comment=Launch Windows, Android and retro games with Wine, Proton, Waydroid or RetroArch
+Exec=ewt gui
+TryExec=ewt
+Icon=elowinetool
+Terminal=false
+Categories=Game;
+Keywords=wine;proton;waydroid;retroarch;games;launcher;
+StartupNotify=true

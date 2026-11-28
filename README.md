@@ -1,0 +1,476 @@
+# EloWineTool
+
+A universal Linux game launcher that collects the games you already own in one CLI and GTK GUI. It discovers the runners and fixes installed on your system, imports game metadata from Steam and other launchers, and launches each title with the right Wine/Proton/emulator command.
+
+**Important scope:** EloWineTool does **not** install games, Wine, Proton, emulators, ROMs or APKs. It finds what is already installed and drives it. Runners shown as `uninstalled` in the catalog are reference entries only until you install them with your package manager, Steam, Bottles, ProtonUp-Qt, etc.
+
+## Features
+
+- CLI (`ewt`) and GTK 3 GUI (`ewt gui`) with a cover-art Home grid.
+- Runner discovery for Wine forks, Proton/GE-Proton, Steam tools, Waydroid, RetroArch cores, standalone emulators, browsers and native Linux games.
+- Bundled runner catalog with installed/uninstalled status and “recommended” filtering.
+- Game import from Steam, Bottles, Heroic, itch.io, Lutris, ROM folders, APK folders, Minecraft installations and arbitrary folders of `.exe` files.
+- Metadata-only launcher integration: Bottles/Heroic/itch games use the underlying runner; Lutris games are handed back to Lutris so its own prefix/config is preserved.
+- Lightweight prefix records plus `winecfg`, `regedit`, `winetricks` and repair tools for Wine/Proton prefixes.
+- Recipe-driven fix system generated from a folder of DLLs, registry files and installers.
+- Optional wrappers: Gamemode, Gamescope, MangoHud, vkBasalt and UMU.
+- Steam Launch Options reader/writer for per-game Gamescope settings.
+- Local cover cache: Steam library art, Lutris/EA App art, Heroic images, Minecraft box art from TheGamesDB, and APK splash screens.
+
+## Requirements
+
+### Always required
+
+- Linux
+- Python 3.10 or newer
+- CLI dependencies: none beyond the Python standard library
+
+### Required only for the GUI
+
+- GTK 3
+- PyGObject (`python3-gi` plus GTK 3 typelibs)
+
+Examples:
+
+```sh
+# Arch / Endeavour / Manjaro
+sudo pacman -S python gtk3 python-gobject
+
+# Debian / Ubuntu
+sudo apt install python3 python3-gi gir1.2-gtk-3.0
+```
+
+### Optional tools EloWineTool can discover
+
+Install only what you actually need:
+
+- Wine family: Wine, Wine-Gecko, Wine-Mono, winetricks, Bottles components, Lutris Wine, Caffe, Vaniglia, Soda, ProtoSoda, Wine-GE
+- Proton family: Steam Proton, GE-Proton, ProtonUp-Qt, protontricks
+- Steam tools: Luxtorpeda, SteamTinkerLaunch
+- Emulators/players: RetroArch + libretro cores, Dolphin, PPSSPP, ScummVM, DOSBox, Ruffle, Chromium
+- Android: Waydroid; `libndk` for arm64-only APKs on x86_64
+- Wrappers/helpers: gamemode, gamescope, MangoHud, vkBasalt, `umu-run`
+- Launchers/metadata sources: Steam, Lutris, Bottles, Heroic, itch.io
+- Minecraft: official Java launcher, Prism/MultiMC/PolyMC, BedrockOnLinux, mcpelauncher, or Wine/Bottles Bedrock installs
+
+EloWineTool will still run without these; it simply has fewer runners to offer.
+
+## Install
+
+### Run directly from a checkout
+
+No installation is needed for the CLI:
+
+```sh
+git clone <repository-url>
+cd <repository-directory>
+./bin/ewt doctor
+./bin/ewt gui
+```
+
+`bin/ewt` adds `src/` to Python's path automatically. The GUI still needs GTK 3 and PyGObject installed from your distribution.
+
+### Install with pipx (recommended)
+
+pipx keeps the tool isolated while still allowing it to see system packages such as PyGObject:
+
+```sh
+python3 -m pip install --user pipx   # if pipx is not already installed
+pipx ensurepath                      # restart your shell afterwards
+make install
+```
+
+`make install`:
+
+1. Installs the desktop entry and icon under `$XDG_DATA_HOME` (default `~/.local/share`).
+2. Runs `pipx install --system-site-packages --force .` (a normal, non-editable install).
+3. Runs `ewt doctor`.
+
+Afterwards these commands are available:
+
+```sh
+ewt
+elo-wine-tool
+ewt-gui
+```
+
+### Install in a virtual environment
+
+If you prefer a venv, include system site packages so GTK/PyGObject remain visible:
+
+```sh
+python3 -m venv --system-site-packages .venv
+. .venv/bin/activate
+python -m pip install -e .
+ewt doctor
+ewt gui
+```
+
+### Remove the installed copy
+
+```sh
+make uninstall
+```
+
+This removes the pipx install and the desktop menu entry. It does not touch your games, prefixes or settings.
+
+## First run on a fresh machine
+
+```sh
+ewt doctor                 # check Python, GTK availability and discovered tools
+ewt runners refresh        # scan for installed runners and cores
+ewt runners list           # installed and catalog-only runners
+ewt runners tools          # helper tools found on PATH
+ewt config paths           # show where settings/state will be stored
+```
+
+Then launch the GUI and import what you already have:
+
+```sh
+ewt gui
+```
+
+Suggested order in the GUI:
+
+1. **Settings → Import Steam** for Steam games.
+2. **Settings → Import launchers** for Bottles/Heroic/itch/Lutris metadata.
+3. **Settings → Import Minecraft** for Java/Bedrock installations.
+4. **Settings → Import ROMs** and **Import APKs** for your collections.
+5. **Games → Add** or **Settings → Scan folder** for standalone games.
+
+Every importer is idempotent: running it again updates existing entries instead of duplicating them.
+
+## CLI overview
+
+Use `--json` **before** the subcommand for machine-readable output:
+
+```sh
+ewt --json games list
+```
+
+| Area | Examples |
+| --- | --- |
+| Runners | `ewt runners list`, `ewt runners list --installed-only`, `ewt runners list --uninstalled`, `ewt runners info proton-experimental`, `ewt runners refresh`, `ewt runners tools`, `ewt runners enable <id>`, `ewt runners disable <id>` |
+| Prefixes | `ewt prefixes list`, `ewt prefixes create "Test prefix" --runner wine-system --arch win64`, `ewt prefixes winecfg <id>`, `ewt prefixes regedit <id>`, `ewt prefixes winetricks <id> vcrun2022 corefonts`, `ewt prefixes repair <id>`, `ewt prefixes delete <id>` |
+| Games | `ewt games list`, `ewt games add "My Game" --exe /path/game.exe --runner wine-system`, `ewt games edit <id> args=-windowed`, `ewt games info <id>`, `ewt games remove <id>` |
+| Import/scan | `ewt games import-steam`, `ewt games import-launchers`, `ewt games import-minecraft`, `ewt games import-roms ~/ROMs`, `ewt games import-apks ~/Downloads`, `ewt games scan ~/Games/Wine` |
+| Launch | `ewt games launch <id> --dry-run`, `ewt games launch <id>`, `ewt games launch <id> --no-wait`, `ewt games desktop <id>` |
+| Steam options | `ewt games steam-launch-options <id>`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%'` |
+| Fixes | `ewt fixes scan`, `ewt fixes list`, `ewt fixes info <id>`, `ewt fixes edit <id>`, `ewt fixes review <id>`, `ewt fixes apply <id> --game <game-id>`, `ewt fixes applied`, `ewt fixes revert` |
+| Config | `ewt config show`, `ewt config set preferences.gamemode true`, `ewt config edit`, `ewt config paths` |
+| Other | `ewt launchers list`, `ewt minecraft list`, `ewt doctor`, `ewt gui`, `ewt --version` |
+
+`ewt games add` supports `--exe`, `--rom`, `--apk`, `--runner`, `--steam-appid`, `--game-args`, `--workdir`, `--core` and `--notes`.
+
+## GUI
+
+`ewt gui` opens these tabs:
+
+- **Home** — cover grid; double-click a cover to launch.
+- **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch.
+- **Launchers** — inventory of launcher apps/storefront clients with metadata import.
+- **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters.
+- **Prefixes** — prefix records and Wine/Proton tools.
+- **Fixes** — generated recipes and application history.
+- **Settings** — all import actions, paths, wrapper preferences and **Sync Steam launch options**.
+
+Steam must be fully exited before syncing Launch Options; otherwise Steam can overwrite them when it closes.
+
+## Runner catalog
+
+The bundled catalog lives in `src/elowinetool/runner_catalog.json`. It is generated from locally cached Bottles component data plus public upstream release tags and is read at startup; EloWineTool does not download release lists while you use it.
+
+- Installed versions are selectable.
+- Catalog-only versions are shown as `uninstalled` and cannot be used until installed externally.
+- **Show only recommended** keeps one sensible current build per family and hides older/nightly/RC/TKG builds. Steam's rolling Proton channels are kept as distinct current channels.
+
+Maintainers can regenerate the catalog with:
+
+```sh
+python3 tools/generate_runner_catalog.py
+```
+
+## Steam games
+
+Steam import records native Linux executables and Windows executables. For Windows games:
+
+- A lone `.exe` in a nested folder is found too, for example `RPG_RT.exe` inside a game subfolder.
+- If Steam has `compatdata/<appid>`, that prefix is linked so existing Proton settings are preserved.
+- Ambiguous installs with several nested executables remain on the plain Steam handoff.
+
+Imported Steam games are **always launched through Steam** by app ID. The runner, prefix and target shown in EloWineTool are reference metadata describing what Steam will use.
+
+```sh
+ewt games import-steam
+ewt games launch <steam-game-id> --dry-run
+# <steam-path> steam://rungameid/<appid>
+```
+
+Game arguments are forwarded with `steam -applaunch <appid> <args>` when set. Put Gamescope in Steam's own per-game Launch Options, not in EloWineTool's process wrapper:
+
+```sh
+ewt games steam-launch-options <id>
+ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%'
+```
+
+## Launchers
+
+The **Launchers** tab is an inventory only; launcher apps are never imported as games. Detection covers Steam, Lutris, Bottles, Heroic, itch.io, the Minecraft Launcher and BedrockOnLinux, plus storefront clients installed through Lutris such as EA App, Battle.net, Epic Games Store, GOG Galaxy, Ubisoft Connect, Origin, Rockstar Games Launcher and Riot Client.
+
+```sh
+ewt launchers list
+ewt --json launchers list
+```
+
+Bottles/Heroic/itch imports map to the underlying runner. Lutris games are handed back to Lutris with `lutris:rungameid/<id>` or `lutris:rungame/<slug>`, preserving its Wine/Proton version, prefix, environment and launcher protocols. No duplicate EloWineTool prefix is created for those games.
+
+## Minecraft
+
+`ewt minecraft list` reports what is installed; it never downloads a launcher, version or APK.
+
+Detected sources:
+
+- Java Edition from `~/.minecraft/versions` and the official launcher.
+- Modded Java instances from Prism, MultiMC and PolyMC (`mmc-pack.json` / `instance.cfg`).
+- Bedrock on Linux from BedrockOnLinux settings and `games/<edition>/<version>` folders.
+- mcpelauncher commands, Flatpak builds and Bedrock APKs.
+- Windows Bedrock (`Minecraft.Windows.exe`) inside Wine/Bottles/Steam prefixes.
+
+```sh
+ewt minecraft list
+ewt games import-minecraft
+```
+
+Add non-standard locations with:
+
+```sh
+ewt config set extra_minecraft_paths '["/path/to/minecraft"]'
+ewt config set extra_apk_paths '["/path/to/apks"]'
+```
+
+Java imports launch the existing launcher; the game notes tell you which version to select. BedrockOnLinux entries call `bedrock-on-linux play` so its bundled Proton/prefix is used.
+
+## Android apps
+
+Import APKs from folders:
+
+```sh
+ewt games import-apks ~/Downloads ~/Games/Android
+```
+
+EloWineTool reads the package ID from each APK. On x86_64, **Waydroid** is the practical runner; arm64-v8a-only apps need an ARM translation layer such as `libndk`. EloWineTool starts the Waydroid session when needed.
+
+Lepton remains in the catalog for aarch64 hosts only. It is not used as an emulation layer on x86_64.
+
+If no downloaded cover exists, EloWineTool can compose a cover from the APK's splash background and logo.
+
+## ROMs and emulators
+
+```sh
+ewt games import-roms ~/ROMs
+ewt config set extra_rom_paths '["/path/to/roms"]'
+```
+
+Common ROM extensions are mapped to RetroArch cores. Standalone runners are used for Dolphin, PPSSPP, ScummVM, DOSBox, Ruffle (Flash) and local HTML/Unity games. Review guessed cores and `workdir`/`args` after import, especially for DOS games.
+
+## Fix recipes
+
+Recipes are generated from the configured fixes directory. By default this is `~/.local/share/elowinetool/fixes` (or `$XDG_DATA_HOME/elowinetool/fixes`); point it at your own collection if needed:
+
+```sh
+ewt config set fixes_dir /path/to/your/fixes
+ewt fixes scan
+ewt fixes list
+```
+
+Recipes are generated once and not overwritten unless you pass `--force`. Supported actions:
+
+| Action | Meaning |
+| --- | --- |
+| `copy` | Copy a DLL/config into the game directory |
+| `reg` | Import a `.reg` with `regedit /S` in the prefix |
+| `install` | Run an `.exe`/`.msi` installer in the prefix |
+| `batch` | Run a `.bat` with `cmd /C` in the prefix |
+| `note` | Human-readable instruction only |
+
+Safety rules:
+
+- Nothing runs automatically; you choose the fix, target game/prefix and runner.
+- Recipes containing installers or batch files start disabled until reviewed.
+- `copy` actions back up overwritten files; `ewt fixes revert` restores them.
+- Registry/install/batch actions cannot be automatically uninstalled.
+
+Placeholders for destinations: `{game_dir}`, `{exe_dir}`, `{prefix}`, `{drive_c}`, `{windows}`, `{system32}`, `{syswow64}`, `{fix_dir}`, `{game_id}`.
+
+## Running games
+
+Launch commands are built per runner:
+
+- Wine family: `WINEPREFIX=... <runner> <exe> <args>`
+- Proton/GE-Proton: `STEAM_COMPAT_DATA_PATH=... <proton> run <exe> <args>`
+- Steam tools: Luxtorpeda/SteamTinkerLaunch compatibility-tool commands
+- Waydroid: `waydroid app launch <package-id>`
+- RetroArch: `retroarch -L <core.so> <rom>`
+- Standalone emulators: Dolphin/PPSSPP/ScummVM/DOSBox/Ruffle commands
+- Web games: `chromium --app=file:///path/to/game.htm`
+- Steam: `steam steam://rungameid/<appid>` (or `-applaunch` with arguments)
+- Native Linux: `<executable> <args>`
+
+Always inspect first with:
+
+```sh
+ewt games launch <id> --dry-run
+```
+
+`--no-wait` detaches the game and records its PID under the cache directory. Logs are written under the data directory.
+
+### Wrappers
+
+Enable globally in Settings/config or per game with `wrappers`/`gamescope_args` JSON:
+
+```sh
+ewt config set preferences.gamemode true
+ewt config set preferences.gamescope true
+ewt config set preferences.gamescope_args "--display-index 0 -f --"
+```
+
+- **Gamescope** is off by default on a fresh install. Steam-style strings such as `gamescope --display-index 0 -f -- %command%` are accepted.
+- Steam, Waydroid and launcher handoffs skip EloWineTool's Gamescope wrapper by default because their own session owns the window. Set `wrappers={"gamescope": true}` on a game to force it, or use Steam Launch Options for Steam games.
+- `wrappers={"gamescope": false}` opts a game out.
+- Game-level `env` overrides are layered on top of runner defaults and Lutris handoffs.
+
+## Prefixes
+
+```sh
+ewt prefixes list
+ewt prefixes create "My Game prefix" --runner wine-system --arch win64
+ewt prefixes winecfg my-game-prefix
+ewt prefixes regedit my-game-prefix
+ewt prefixes winetricks my-game-prefix vcrun2022 corefonts
+ewt prefixes repair my-game-prefix
+ewt prefixes delete my-game-prefix
+```
+
+A lightweight prefix record is created on first launch for Wine/Proton games. `prefixes create` additionally runs `wineboot -u` immediately. Explicit prefixes default to `$XDG_DATA_HOME/elowinetool/prefixes`.
+
+Steam and Lutris handoffs keep using their own prefixes; EloWineTool does not replace them.
+
+## Configuration and data locations
+
+EloWineTool follows the XDG base directories. Run `ewt config paths` to see the resolved paths on your machine.
+
+| Content | Default location |
+| --- | --- |
+| Settings | `~/.config/elowinetool/settings.json` |
+| Game/prefix state | `~/.local/share/elowinetool/state.json` |
+| Fix recipes | `~/.config/elowinetool/recipes/*.json` |
+| Prefix records | `~/.local/share/elowinetool/prefixes/` |
+| Logs | `~/.local/share/elowinetool/logs/` |
+| PID/cache files | `~/.local/share/elowinetool/cache/` |
+| Cached cover art | `~/.local/share/elowinetool/covers/` |
+| Desktop entries | `~/.local/share/applications/` |
+
+Set paths with `ewt config set <key> <value>`, for example:
+
+```sh
+ewt config set prefixes_dir /mnt/games/prefixes
+ewt config set extra_proton_paths '["/opt/steam/compatibilitytools.d"]'
+ewt config set extra_wine_paths '["/opt/wine-custom"]'
+ewt config set preferences.wine_debug "-all"
+```
+
+`XDG_CONFIG_HOME` and `XDG_DATA_HOME` override the defaults above. Older releases used the misspelled directory name `elowiinetool`; on first run EloWineTool automatically moves those folders to the corrected `elowinetool` names, preserving your games, prefixes, settings and covers.
+
+**Nothing personal is stored in this repository.** Game lists, prefixes, logs, Steam configuration and cached covers live in your own config/data directories, outside the source tree.
+
+## Cover art and privacy
+
+Cover lookup order:
+
+1. Explicit `cover`/`cover_path` on the game.
+2. Locally cached cover.
+3. Local Steam library cache.
+4. Lutris/EA App pack art, Heroic images and art beside the executable.
+5. APK splash artwork extracted locally (with a failure marker to avoid repeats).
+6. Steam CDN (cached locally on first use).
+7. Minecraft front box art from TheGamesDB.
+
+Network access is used only for Steam and TheGamesDB cover downloads. There is no telemetry or account/password storage. If a download fails, a marker prevents repeated attempts for 24 hours.
+
+## Troubleshooting
+
+Start with:
+
+```sh
+ewt doctor
+ewt config paths
+ewt games launch <id> --dry-run
+```
+
+| Symptom | What to check |
+| --- | --- |
+| `ewt` not found | Run `pipx ensurepath`, restart the shell, or use `./bin/ewt`. |
+| GUI will not start | Install GTK 3 + PyGObject; check `ewt doctor`. |
+| Runner missing | Install it externally, then run `ewt runners refresh`. |
+| Game command looks wrong | Use `--dry-run`; check `exe`, `workdir`, `args` and runner ID with `ewt games info <id>`. |
+| Steam Launch Options did not save | Fully exit Steam first; Steam rewrites config on shutdown. |
+| Steam game does not use Gamescope | Gamescope must be set in Steam's own per-game Launch Options. |
+| Waydroid app will not launch | Check `waydroid-container.service` and ARM translation (`libndk`) for arm64 apps. |
+| No cover art | Check `~/.local/share/elowinetool/covers/` and network access; remove a `.missing` marker to retry. |
+
+## Known limitations
+
+- EloWineTool is a launcher, not an installer. Catalog-only runners are metadata.
+- Fix recipes are conservative; installer/batch actions require review and registry/install actions have no automatic uninstall.
+- Local game state is JSON, not a replacement for Steam/GOG libraries.
+- Launcher import needs the games already installed by Bottles/Heroic/itch/Lutris.
+- ROM import guesses cores; review PS2, `.bin`/`.cue` and DOS entries manually.
+- Lepton is aarch64-only and is not used as emulation on x86_64.
+- Waydroid needs its container service; ARM-only APKs need an ARM translation layer.
+- Steam-side tool choices for Luxtorpeda/SteamTinkerLaunch still have to be made in Steam when using them as Steam Play tools.
+
+## Development
+
+```sh
+make test                                  # unittest suite
+python3 -m compileall -q src tests         # syntax check
+make doctor                                # same checks as ewt doctor, from source
+make clean                                 # remove caches/egg-info
+```
+
+The bundled catalog is generated by `tools/generate_runner_catalog.py`; normal users do not need to run it.
+
+## Project layout
+
+```text
+.gitignore                         generated files to ignore
+LICENSE                            MIT license
+Makefile                           install/test/doctor/desktop helpers
+bin/ewt                            source-tree entry point
+share/applications/                freedesktop menu entry
+share/icons/hicolor/scalable/apps  application icon
+src/elowinetool/
+  cli.py                           argparse CLI
+  gui.py                           GTK 3 interface
+  discovery.py                     runner/tool/core discovery
+  catalog.py                       bundled version catalog
+  runner_catalog.json              generated catalog of known runner versions
+  covers.py                        cover lookup, download and APK splash extraction
+  launcher.py                      command construction + wrappers
+  prefixes.py                      prefix lifecycle
+  fixes.py                         recipe generation/application
+  games.py                         import/scan/library helpers
+  launchers.py                     Bottles/Heroic/itch/Lutris metadata import
+  minecraft.py                     Java/Bedrock detection
+  models.py                        runner and catalog models
+  settings.py                      persistent settings
+  store.py                         local JSON state
+  paths.py                         XDG path resolution
+  utils.py                         Steam VDF, APK and general helpers
+tests/                             unittest suite
+tools/generate_runner_catalog.py   regenerate the bundled catalog
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

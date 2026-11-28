@@ -1,0 +1,751 @@
+"""Command-line interface for EloWineTool."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+from . import __version__
+from .discovery import Discovery
+from .fixes import (
+    apply_fix,
+    get_recipe,
+    load_recipes,
+    open_recipe_in_editor,
+    recipe_file,
+    revert_fix,
+    save_recipe,
+    scan_fixes_dir,
+)
+from .games import (
+    ensure_game_prefix,
+    import_apks,
+    import_roms,
+    import_steam,
+    make_game,
+    pick_runner,
+    scan_for_games,
+)
+from .launcher import build_game_command, launch, run_prefix_tool
+from .launchers import LAUNCHERS, detect_launchers, import_launchers
+from .minecraft import detect_minecraft, import_minecraft
+from .models import PREFIX_TYPES, RUNNER_TYPES, STEAM_TOOL_TYPES, Runner
+from .paths import Paths
+from .prefixes import create_prefix, delete_prefix
+from .settings import Settings
+from .store import Store
+from .utils import (
+    EWTError,
+    expand,
+    format_table,
+    now_iso,
+    set_steam_launch_options,
+    steam_is_running,
+    steam_launch_options,
+)
+
+
+class Context:
+    def __init__(self, as_json: bool = False):
+        self.paths = Paths.discover()
+        self.paths.ensure()
+        self.settings = Settings(self.paths)
+        self.store = Store(self.paths)
+        self.discovery = Discovery(self.settings, self.paths)
+        self._runners: list[Runner] | None = None
+        self._tools: dict[str, str] | None = None
+        self.as_json = as_json
+
+    @property
+    def runners(self) -> list[Runner]:
+        if self._runners is None:
+            self._runners = self.discovery.runners()
+        return self._runners
+
+    @property
+    def tools(self) -> dict[str, str]:
+        if self._tools is None:
+            self._tools = self.discovery.tools()
+        return self._tools
+
+    def runner(
+        self,
+        runner_id: str | None = None,
+        game: dict[str, Any] | None = None,
+        prefix: dict[str, Any] | None = None,
+        allow_uninstalled: bool = False,
+    ) -> Runner:
+        wanted = runner_id
+        if not wanted and game:
+            wanted = game.get("runner_id")
+        if not wanted and prefix:
+            wanted = prefix.get("runner_id")
+        if not wanted:
+            wanted = pick_runner(self.runners, self.settings)
+        runner = next((r for r in self.runners if r.id == wanted), None)
+        if not runner:
+            raise EWTError(f"Unknown runner {wanted!r} (run 'ewt runners list')")
+        if not runner.installed and not allow_uninstalled:
+            raise EWTError(f"Runner {runner.name} {runner.version} is not installed")
+        return runner
+
+    def emit(self, data: Any, text: Callable[[], str] | str) -> None:
+        if self.as_json:
+            print(json.dumps(data, indent=2, ensure_ascii=False, default=str))
+        else:
+            print(text() if callable(text) else text)
+
+
+def _game_by_id(ctx: Context, game_id: str) -> dict[str, Any]:
+    game = ctx.store.resolve_game(game_id)
+    if not game:
+        raise EWTError(f"Unknown game {game_id!r}")
+    return game
+
+
+def _prefix_by_id(ctx: Context, prefix_id: str) -> dict[str, Any]:
+    prefix = ctx.store.resolve_prefix(prefix_id)
+    if not prefix:
+        raise EWTError(f"Unknown prefix {prefix_id!r}")
+    return prefix
+
+
+# -- runners -------------------------------------------------------------
+def cmd_runners(args: argparse.Namespace, ctx: Context) -> None:
+    action = args.action
+    if action == "list":
+        runners = ctx.runners
+        if args.type:
+            runners = [r for r in runners if r.type == args.type]
+        if args.installed_only:
+            runners = [r for r in runners if r.installed]
+        if args.uninstalled:
+            runners = [r for r in runners if not r.installed]
+        ctx.emit(
+            [r.to_dict() for r in runners],
+            lambda: format_table(
+                ["ID", "TYPE", "NAME", "VERSION", "STATUS", "ENABLED", "PATH"],
+                [
+                    (r.id, r.type_label, r.name, r.version, r.status_label,
+                     "yes" if r.enabled else "no", r.binary)
+                    for r in runners
+                ],
+            ),
+        )
+    elif action == "refresh":
+        runners = ctx.discovery.scan()
+        installed = sum(1 for r in runners if r.installed)
+        uninstalled = len(runners) - installed
+        ctx.emit(
+            {
+                "scanned_at": now_iso(),
+                "installed": installed,
+                "uninstalled": uninstalled,
+                "count": len(runners),
+            },
+            f"Discovered {installed} installed runners; {uninstalled} catalog versions are uninstalled.",
+        )
+    elif action == "info":
+        runner = ctx.runner(args.id, allow_uninstalled=True)
+        game_count = sum(1 for g in ctx.store.games().values() if g.get("runner_id") == runner.id)
+        data = dict(runner.to_dict(), games_using=game_count)
+        ctx.emit(data, lambda: "\n".join(
+            f"{key}: {value}" for key, value in data.items()
+            if key not in {"cores"} or value
+        ))
+        if runner.cores and not ctx.as_json:
+            print("Cores:")
+            print(format_table(["ID", "NAME", "SYSTEM"], [(c["id"], c["name"], c["system"]) for c in runner.cores]))
+    elif action in {"enable", "disable"}:
+        runner = ctx.runner(args.id, allow_uninstalled=True)
+        if not runner.installed:
+            raise EWTError(f"Cannot {action} {runner.name} {runner.version}: it is not installed")
+        disabled = set(ctx.settings.get("disabled_runners", []) or [])
+        if action == "enable":
+            disabled.discard(runner.id)
+        else:
+            disabled.add(runner.id)
+        ctx.settings.set("disabled_runners", sorted(disabled))
+        ctx.settings.save()
+        if ctx._runners is not None:
+            for item in ctx._runners:
+                if item.id == runner.id:
+                    item.enabled = action == "enable"
+        ctx.emit({"id": runner.id, "enabled": action == "enable"}, f"{runner.name} {action}d.")
+    elif action == "tools":
+        tools = ctx.tools
+        ctx.emit(tools, lambda: format_table(["TOOL", "PATH"], sorted(tools.items())))
+
+
+# -- prefixes ------------------------------------------------------------
+def cmd_prefixes(args: argparse.Namespace, ctx: Context) -> None:
+    action = args.action
+    if action == "list":
+        prefixes = list(ctx.store.prefixes().values())
+        runner_names = {runner.id: runner.name for runner in ctx.runners}
+        ctx.emit(
+            prefixes,
+            lambda: format_table(
+                ["ID", "NAME", "ARCH", "RUNNER", "PATH"],
+                [
+                    (
+                        p["id"], p["name"], p.get("arch", ""),
+                        runner_names.get(p.get("runner_id")) or p.get("runner_id") or "-",
+                        p["path"],
+                    )
+                    for p in prefixes
+                ],
+            ),
+        )
+    elif action == "create":
+        prefix = create_prefix(
+            args.name, ctx.store, ctx.settings, ctx.paths, ctx.runners,
+            runner_id=args.runner, arch=args.arch, path=args.path,
+        )
+        ctx.emit(prefix, f"Created prefix {prefix['name']} at {prefix['path']}")
+    elif action == "delete":
+        prefix = _prefix_by_id(ctx, args.id)
+        delete_prefix(
+            prefix["id"], ctx.store,
+            remove_files=not args.keep_files, force=args.force,
+        )
+        ctx.emit({"deleted": prefix["id"]}, f"Deleted prefix {prefix['name']}")
+    elif action == "info":
+        prefix = _prefix_by_id(ctx, args.id)
+        games = [g["name"] for g in ctx.store.games().values() if g.get("prefix_id") == prefix["id"]]
+        from .prefixes import prefix_paths
+
+        data = dict(prefix, paths={k: str(v) for k, v in prefix_paths(prefix).items()}, games=games)
+        ctx.emit(data, lambda: _prefix_info_text(prefix, games))
+    elif action in {"winecfg", "regedit", "repair", "winetricks"}:
+        prefix = _prefix_by_id(ctx, args.id)
+        runner = ctx.runner(args.runner, prefix=prefix)
+        if action == "winecfg":
+            tool, extra = "winecfg", []
+        elif action == "regedit":
+            tool, extra = "regedit", []
+        elif action == "repair":
+            tool, extra = "wineboot", ["-u"]
+        else:
+            tool, extra = "winetricks", list(args.verbs or [])
+            if not extra:
+                raise EWTError("Provide at least one winetricks verb")
+        proc = run_prefix_tool(runner, prefix, tool, extra, ctx.settings, ctx.tools)
+        output = (proc.stdout or "") + (proc.stderr or "")
+        ctx.emit({"returncode": proc.returncode, "output": output}, output.strip() or f"{action} completed (status {proc.returncode})")
+
+
+def _prefix_info_text(prefix: dict[str, Any], games: list[str]) -> str:
+    from .prefixes import prefix_paths
+
+    lines = [f"{key}: {value}" for key, value in prefix.items()]
+    lines.append("paths:")
+    lines.extend(f"  {key}: {value}" for key, value in prefix_paths(prefix).items())
+    lines.append("games: " + (", ".join(games) or "(none)"))
+    return "\n".join(lines)
+
+
+# -- fixes ---------------------------------------------------------------
+def cmd_fixes(args: argparse.Namespace, ctx: Context) -> None:
+    action = args.action
+    recipes = load_recipes(ctx.paths)
+    if action == "scan":
+        created, updated = scan_fixes_dir(ctx.settings.get("fixes_dir"), ctx.paths, force=args.force)
+        ctx.emit({"created": created, "updated": updated}, f"Scanned fixes: {created} new, {updated} updated.")
+    elif action == "list":
+        ctx.emit([r.to_dict() for r in recipes], lambda: format_table(
+            ["ID", "NAME", "KIND", "TARGET", "READY", "REVIEWED"],
+            [(r.id, r.name, r.kind, r.target, "yes" if r.ready else "no", "yes" if r.reviewed else "no") for r in recipes],
+        ))
+    elif action == "info":
+        recipe = get_recipe(ctx.paths, args.id)
+        applied = [a for a in ctx.store.applications() if a.get("fix_id") == recipe.id]
+        data = dict(recipe.to_dict(), applications=len(applied))
+        ctx.emit(data, lambda: "\n".join([
+            f"Name: {recipe.name} [{recipe.id}]",
+            f"Kind: {recipe.kind}  Target: {recipe.target}  Ready: {recipe.ready}  Reviewed: {recipe.reviewed}",
+            f"Source: {recipe.source}",
+            f"Description: {recipe.description}",
+            f"Notes: {recipe.notes or '(none)'}",
+            "Actions:",
+            *[f"  {i + 1}. {a.get('type')}: {a.get('source') or a.get('file') or a.get('text', '')}" + (f" -> {a['destination']}" if a.get("destination") else "") for i, a in enumerate(recipe.actions)],
+            f"Applied {len(applied)} time(s)",
+        ]))
+    elif action == "edit":
+        open_recipe_in_editor(ctx.paths, args.id)
+        path = recipe_file(ctx.paths, args.id)
+        ctx.emit({"path": str(path)}, f"Edited recipe: {path}")
+    elif action == "review":
+        recipe = get_recipe(ctx.paths, args.id)
+        recipe.reviewed = True
+        recipe.enabled = True
+        save_recipe(ctx.paths, recipe)
+        ctx.emit({"id": recipe.id, "reviewed": True, "enabled": True}, f"Marked {recipe.name} as reviewed and enabled.")
+    elif action == "apply":
+        recipe = get_recipe(ctx.paths, args.id)
+        game = _game_by_id(ctx, args.game) if args.game else None
+        prefix = _prefix_by_id(ctx, args.prefix) if args.prefix else None
+        if game and not prefix and recipe.target != "game":
+            prefix = ensure_game_prefix(game, ctx.store, ctx.settings, ctx.runners)
+        if not game and recipe.target == "game":
+            raise EWTError("This fix needs --game")
+        if not prefix and recipe.target == "prefix":
+            raise EWTError("This fix needs --prefix (or --game with a prefix)")
+        runner = ctx.runner(args.runner, game=game, prefix=prefix)
+        record = apply_fix(
+            recipe, game, prefix, runner, ctx.settings, ctx.paths, ctx.store, ctx.tools,
+            dry_run=args.dry_run,
+            log=(lambda _: None) if ctx.as_json else None,
+        )
+        ctx.emit(record, f"Applied {recipe.name}" + (" (dry run)" if args.dry_run else ""))
+    elif action == "revert":
+        applications = ctx.store.applications()
+        if not applications:
+            raise EWTError("No applied fixes to revert")
+        index = args.index if args.index is not None else len(applications) - 1
+        if not 0 <= index < len(applications):
+            raise EWTError(f"Application index {index} out of range")
+        revert_fix(index, ctx.store, log=(lambda _: None) if ctx.as_json else None)
+        ctx.emit({"reverted": index}, f"Reverted application #{index}")
+    elif action == "applied":
+        ctx.emit(ctx.store.applications(), lambda: format_table(
+            ["#", "FIX", "GAME/PREFIX", "APPLIED AT"],
+            [(i, a.get("fix_name"), a.get("game_id") or a.get("prefix_id") or "-", a.get("applied_at")) for i, a in enumerate(ctx.store.applications())],
+        ))
+    elif action == "source":
+        path = str(expand(ctx.settings.get("fixes_dir")))
+        if shutil.which("xdg-open"):
+            import subprocess
+
+            subprocess.Popen(["xdg-open", path])
+        ctx.emit({"path": path}, path)
+
+
+# -- games ---------------------------------------------------------------
+def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
+    action = args.action
+    if action == "list":
+        games = list(ctx.store.games().values())
+        ctx.emit(games, lambda: format_table(
+            ["ID", "NAME", "RUNNER", "PREFIX", "SOURCE", "EXECUTABLE"],
+            [(g["id"], g["name"], g.get("runner_id") or "-", g.get("prefix_id") or "-", g.get("source", ""), g.get("exe") or g.get("rom") or g.get("apk") or "-") for g in games],
+        ))
+    elif action == "add":
+        chosen = ctx.runner(args.runner) if args.runner else None
+        game = make_game(
+            args.name,
+            runner_id=chosen.id if chosen else pick_runner(ctx.runners, ctx.settings),
+            exe=args.exe,
+            rom=args.rom,
+            apk=args.apk,
+            steam_appid=args.steam_appid,
+            args=args.game_args or "",
+            workdir=args.workdir or "",
+            notes=args.notes or "",
+            core_id=args.core,
+        )
+        appid_runners = {"steam", *STEAM_TOOL_TYPES}
+        if not any((game["exe"], game["rom"], game["apk"])):
+            if not (chosen and chosen.type in appid_runners and args.steam_appid):
+                raise EWTError(
+                    "Provide --exe, --rom, --apk, or --steam-appid with a Steam/Steam-tool runner"
+                )
+        game_id = ctx.store.add_game(game)
+        ctx.emit({"id": game_id}, f"Added game {game['name']} as {game_id}")
+    elif action == "edit":
+        game = _game_by_id(ctx, args.id)
+        changes: dict[str, Any] = {}
+        for pair in args.values:
+            if "=" not in pair:
+                raise EWTError(f"Expected key=value, got {pair!r}")
+            key, value = pair.split("=", 1)
+            if key in {"env", "wrappers"}:
+                try:
+                    parsed = json.loads(value)
+                except ValueError as exc:
+                    raise EWTError(f"Invalid JSON for {key}: {exc}") from exc
+                if not isinstance(parsed, dict):
+                    raise EWTError(f"{key} must be a JSON object")
+                changes[key] = parsed
+            elif key == "launch_command":
+                try:
+                    parsed = json.loads(value)
+                except ValueError:
+                    parsed = shlex.split(value)
+                if not isinstance(parsed, list) or not all(isinstance(part, str) for part in parsed):
+                    raise EWTError("launch_command must be a JSON list of strings or a shell command")
+                changes[key] = parsed
+            else:
+                changes[key] = value
+        ctx.store.update_game(game["id"], changes)
+        ctx.emit(ctx.store.get_game(game["id"]), f"Updated {game['name']}")
+    elif action == "remove":
+        game = _game_by_id(ctx, args.id)
+        ctx.store.remove_game(game["id"])
+        ctx.emit({"removed": game["id"]}, f"Removed {game['name']}")
+    elif action == "scan":
+        count = scan_for_games(args.directory, ctx.store, ctx.settings, ctx.runners)
+        ctx.emit({"added": count}, f"Added {count} game(s) from {args.directory}")
+    elif action == "import-steam":
+        created, updated = import_steam(ctx.store, ctx.settings, ctx.runners)
+        ctx.emit({"created": created, "updated": updated}, f"Steam import: {created} new, {updated} updated.")
+    elif action == "import-roms":
+        count = import_roms(ctx.store, ctx.settings, ctx.runners, args.directories)
+        ctx.emit({"added": count}, f"Added {count} ROM(s).")
+    elif action == "import-apks":
+        count = import_apks(ctx.store, ctx.settings, ctx.runners, args.directories)
+        ctx.emit({"added": count}, f"Added {count} Android game(s).")
+    elif action == "import-launchers":
+        counts = import_launchers(ctx.store, ctx.runners, args.launchers or LAUNCHERS)
+        total = sum(counts.values())
+        detail = ", ".join(f"{name}={count}" for name, count in counts.items())
+        ctx.emit(counts, f"Launcher import: {total} game(s). {detail}")
+    elif action == "import-minecraft":
+        created, updated = import_minecraft(ctx.store, ctx.settings, ctx.runners)
+        ctx.emit(
+            {"created": created, "updated": updated},
+            f"Minecraft import: {created} new, {updated} updated.",
+        )
+    elif action == "launch":
+        game = _game_by_id(ctx, args.id)
+        runner = ctx.runner(args.runner, game=game)
+        prefix = _prefix_by_id(ctx, args.prefix) if args.prefix else None
+        if not prefix and game.get("prefix_id"):
+            prefix = ctx.store.get_prefix(game["prefix_id"])
+        if (
+            runner.type in PREFIX_TYPES | {"lepton"}
+            and not prefix
+            and not game.get("launch_command")
+            and not game.get("launch_via_steam")
+        ):
+            prefix = ensure_game_prefix(game, ctx.store, ctx.settings, ctx.runners)
+        argv, env, cwd = build_game_command(game, runner, prefix, ctx.settings, ctx.tools)
+        proc = launch(
+            game, runner, prefix, ctx.settings, ctx.paths, ctx.tools,
+            wait=not args.no_wait, dry_run=args.dry_run,
+            log_callback=(lambda _: None) if ctx.as_json else None,
+        )
+        returncode = getattr(proc, "returncode", None)
+        ctx.emit(
+            {
+                "command": argv, "env": env, "cwd": cwd,
+                "pid": getattr(proc, "pid", None), "returncode": returncode,
+            },
+            f"Launched {game['name']}" if proc else "Dry run complete",
+        )
+        if returncode not in (None, 0):
+            raise EWTError(f"Game exited with status {returncode}")
+    elif action == "desktop":
+        game = _game_by_id(ctx, args.id)
+        create_desktop_entry(game, ctx.paths)
+        ctx.emit({"path": str(ctx.paths.desktop_dir / f"ewt-{game['id']}.desktop")}, f"Created desktop entry for {game['name']}")
+    elif action == "steam-launch-options":
+        game = _game_by_id(ctx, args.id)
+        appid = str(game.get("steam_appid") or "")
+        if not appid:
+            raise EWTError(f"Game {game['name']} has no Steam app ID")
+        if args.options is None:
+            current = steam_launch_options().get(appid, "")
+            ctx.emit(
+                {"appid": appid, "launch_options": current},
+                lambda: f"{appid}: {current or '(none)'}",
+            )
+            return
+        if steam_is_running():
+            raise EWTError("Steam is running; fully exit Steam before changing Launch Options")
+        files = set_steam_launch_options(appid, args.options)
+        if not files:
+            raise EWTError(f"No Steam config contains app ID {appid}")
+        ctx.emit(
+            {"appid": appid, "launch_options": args.options, "files": [str(p) for p in files]},
+            f"Set Steam Launch Options for {game['name']}",
+        )
+    elif action == "info":
+        game = _game_by_id(ctx, args.id)
+        runner = ctx.runner(game=game)
+        prefix = ctx.store.get_prefix(game.get("prefix_id")) if game.get("prefix_id") else None
+        data = dict(game, runner=runner.display_name, prefix=prefix["name"] if prefix else None)
+        ctx.emit(data, lambda: "\n".join(f"{key}: {value}" for key, value in data.items()))
+
+
+def cmd_minecraft(args: argparse.Namespace, ctx: Context) -> None:
+    entries = detect_minecraft(ctx.settings, ctx.runners)
+    if args.edition:
+        entries = [entry for entry in entries if entry.edition.lower() == args.edition.lower()]
+    ctx.emit(
+        [entry.to_dict() for entry in entries],
+        lambda: format_table(
+            ["ID", "EDITION", "VERSION", "SOURCE", "RUNNER", "PATH"],
+            [
+                (entry.id, entry.edition, entry.version or "-", entry.source,
+                 entry.runner_id or "-", entry.path)
+                for entry in entries
+            ],
+        ),
+    )
+
+
+def cmd_launchers(args: argparse.Namespace, ctx: Context) -> None:
+    entries = detect_launchers(ctx.tools)
+    ctx.emit(
+        [entry.to_dict() for entry in entries],
+        lambda: format_table(
+            ["ID", "NAME", "KIND", "SOURCE", "VERSION", "COMMAND"],
+            [
+                (entry.id, entry.name, entry.kind, entry.source,
+                 entry.version or "-", entry.command_text)
+                for entry in entries
+            ],
+        ),
+    )
+
+
+def create_desktop_entry(game: dict[str, Any], paths: Paths) -> Path:
+    entry = paths.desktop_dir / f"ewt-{game['id']}.desktop"
+    name = str(game["name"]).replace("\n", " ").replace("\r", " ")
+    entry.write_text(
+        "\n".join([
+            "[Desktop Entry]",
+            "Type=Application",
+            f"Name={name}",
+            f"Exec=ewt games launch {shlex.quote(str(game['id']))}",
+            "Comment=Launched by EloWineTool",
+            "Categories=Game;",
+            "Terminal=false",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    return entry
+
+
+# -- config / doctor -----------------------------------------------------
+def cmd_config(args: argparse.Namespace, ctx: Context) -> None:
+    action = args.action
+    if action == "show":
+        ctx.emit(ctx.settings.data, lambda: json.dumps(ctx.settings.data, indent=2))
+    elif action == "set":
+        value: Any = args.value
+        if value.lower() in {"true", "false"}:
+            value = value.lower() == "true"
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, (list, dict, int, float)) and not (isinstance(parsed, int) and value.isdigit()):
+                value = parsed
+        except (ValueError, TypeError):
+            pass
+        ctx.settings.set(args.key, value)
+        ctx.settings.save()
+        ctx.emit({args.key: value}, f"Set {args.key} = {value}")
+    elif action == "paths":
+        names = (
+            "config", "data", "settings_file", "state_file", "recipes_dir", "fixes_dir",
+            "prefixes_dir", "logs_dir", "cache_dir", "desktop_dir",
+        )
+        data = {name: str(getattr(ctx.paths, name)) for name in names}
+        ctx.emit(data, lambda: "\n".join(f"{k}: {v}" for k, v in data.items()))
+    elif action == "edit":
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
+        import subprocess
+
+        subprocess.run([editor, str(ctx.paths.settings_file)], check=False)
+
+
+def cmd_doctor(args: argparse.Namespace, ctx: Context) -> None:
+    runners = ctx.runners
+    installed = [r for r in runners if r.installed]
+    uninstalled = [r for r in runners if not r.installed]
+    tools = ctx.tools
+    recipes = load_recipes(ctx.paths)
+    warnings: list[str] = []
+    try:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("GdkPixbuf", "2.0")
+        gtk_available = True
+    except (ImportError, ValueError) as exc:
+        gtk_available = False
+        warnings.append(f"GTK 3/PyGObject unavailable; ewt gui will not start: {exc}")
+    if not any(r.type in PREFIX_TYPES for r in installed):
+        warnings.append("No Wine/Proton runner found")
+    fixes_dir = expand(ctx.settings.get("fixes_dir"))
+    if not fixes_dir.is_dir():
+        warnings.append(f"Fixes directory missing: {fixes_dir}")
+    if not recipes:
+        warnings.append("No fix recipes generated (run 'ewt fixes scan')")
+    if not tools.get("gamemoderun"):
+        warnings.append("gamemoderun not found")
+    lepton_installed = any(r.type == "lepton" for r in installed)
+    waydroid_installed = any(r.type == "waydroid" for r in installed)
+    if ctx.discovery.runners() and not (lepton_installed or waydroid_installed):
+        warnings.append("No Android APK runner found (Waydroid or Lepton)")
+    if lepton_installed and os.uname().machine != "aarch64":
+        detail = "; Waydroid is available for APKs" if waydroid_installed else ""
+        warnings.append(
+            f"Lepton is an aarch64-only compatibility tool; this {os.uname().machine} host cannot run it{detail}"
+        )
+    elif lepton_installed and not shutil.which("podman"):
+        warnings.append("Lepton found but podman is not installed")
+    counts: dict[str, int] = {}
+    for runner in installed:
+        counts[runner.type] = counts.get(runner.type, 0) + 1
+    minecraft_entries = detect_minecraft(ctx.settings, ctx.runners)
+    data = {
+        "version": __version__,
+        "gtk_available": gtk_available,
+        "runners": counts,
+        "runners_installed": len(installed),
+        "runners_uninstalled": len(uninstalled),
+        "tools": tools,
+        "games": len(ctx.store.games()),
+        "prefixes": len(ctx.store.prefixes()),
+        "fix_recipes": len(recipes),
+        "minecraft_detected": len(minecraft_entries),
+        "minecraft_java": sum(1 for entry in minecraft_entries if entry.edition == "Java"),
+        "minecraft_bedrock": sum(1 for entry in minecraft_entries if entry.edition == "Bedrock"),
+        "warnings": warnings,
+    }
+    ctx.emit(data, lambda: "\n".join([
+        f"EloWineTool {__version__}",
+        f"Runners: {len(installed)} installed, {len(uninstalled)} uninstalled catalog versions",
+        "Installed: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"),
+        f"Games: {len(ctx.store.games())}  Prefixes: {len(ctx.store.prefixes())}  Fix recipes: {len(recipes)}",
+        f"Minecraft: {len(minecraft_entries)} detected "
+        f"({sum(1 for entry in minecraft_entries if entry.edition == 'Java')} Java, "
+        f"{sum(1 for entry in minecraft_entries if entry.edition == 'Bedrock')} Bedrock)",
+        "Tools: " + ", ".join(sorted(tools)),
+        "Warnings: " + ("; ".join(warnings) if warnings else "none"),
+    ]))
+
+
+# -- argparse ------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="ewt", description="EloWineTool - universal Linux game launcher")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    runners = sub.add_parser("runners", help="discover and manage runners")
+    runners_sub = runners.add_subparsers(dest="action", required=True)
+    r_list = runners_sub.add_parser("list"); r_list.add_argument("--type", choices=RUNNER_TYPES)
+    status_filter = r_list.add_mutually_exclusive_group()
+    status_filter.add_argument("--installed-only", action="store_true", help="hide catalog versions that are not installed")
+    status_filter.add_argument("--uninstalled", action="store_true", help="show only catalog versions that are not installed")
+    runners_sub.add_parser("refresh")
+    r_info = runners_sub.add_parser("info"); r_info.add_argument("id")
+    for action in ("enable", "disable"):
+        p = runners_sub.add_parser(action); p.add_argument("id")
+    runners_sub.add_parser("tools")
+
+    prefixes = sub.add_parser("prefixes", help="manage Wine/Proton prefixes")
+    prefixes_sub = prefixes.add_subparsers(dest="action", required=True)
+    prefixes_sub.add_parser("list")
+    p_create = prefixes_sub.add_parser("create")
+    p_create.add_argument("name"); p_create.add_argument("--runner"); p_create.add_argument("--arch", default="win64", choices=["win32", "win64"]); p_create.add_argument("--path")
+    p_delete = prefixes_sub.add_parser("delete"); p_delete.add_argument("id"); p_delete.add_argument("--keep-files", action="store_true")
+    p_delete.add_argument("--force", action="store_true", help="also delete files from externally owned prefixes")
+    p_info = prefixes_sub.add_parser("info"); p_info.add_argument("id")
+    for action in ("winecfg", "regedit", "repair"):
+        p = prefixes_sub.add_parser(action); p.add_argument("id"); p.add_argument("--runner")
+    p_wt = prefixes_sub.add_parser("winetricks"); p_wt.add_argument("id"); p_wt.add_argument("verbs", nargs="*"); p_wt.add_argument("--runner")
+
+    fixes = sub.add_parser("fixes", help="manage fix recipes")
+    fixes_sub = fixes.add_subparsers(dest="action", required=True)
+    f_scan = fixes_sub.add_parser("scan"); f_scan.add_argument("--force", action="store_true")
+    fixes_sub.add_parser("list")
+    f_info = fixes_sub.add_parser("info"); f_info.add_argument("id")
+    f_edit = fixes_sub.add_parser("edit"); f_edit.add_argument("id")
+    f_review = fixes_sub.add_parser("review"); f_review.add_argument("id")
+    f_apply = fixes_sub.add_parser("apply")
+    f_apply.add_argument("id"); f_apply.add_argument("--game"); f_apply.add_argument("--prefix"); f_apply.add_argument("--runner"); f_apply.add_argument("--dry-run", action="store_true")
+    f_revert = fixes_sub.add_parser("revert"); f_revert.add_argument("index", type=int, nargs="?")
+    fixes_sub.add_parser("applied")
+    fixes_sub.add_parser("source")
+
+    games = sub.add_parser("games", help="manage and launch games")
+    games_sub = games.add_subparsers(dest="action", required=True)
+    games_sub.add_parser("list")
+    g_add = games_sub.add_parser("add")
+    g_add.add_argument("name"); g_add.add_argument("--exe"); g_add.add_argument("--rom"); g_add.add_argument("--apk")
+    g_add.add_argument("--runner"); g_add.add_argument("--steam-appid"); g_add.add_argument("--game-args", dest="game_args"); g_add.add_argument("--workdir"); g_add.add_argument("--core"); g_add.add_argument("--notes")
+    g_edit = games_sub.add_parser("edit"); g_edit.add_argument("id"); g_edit.add_argument("values", nargs="+", help="key=value pairs")
+    g_remove = games_sub.add_parser("remove"); g_remove.add_argument("id")
+    g_scan = games_sub.add_parser("scan"); g_scan.add_argument("directory")
+    games_sub.add_parser("import-steam")
+    g_roms = games_sub.add_parser("import-roms"); g_roms.add_argument("directories", nargs="*")
+    g_apks = games_sub.add_parser("import-apks"); g_apks.add_argument("directories", nargs="*")
+    g_launchers = games_sub.add_parser("import-launchers")
+    g_launchers.add_argument("launchers", nargs="*", choices=LAUNCHERS)
+    games_sub.add_parser("import-minecraft")
+    g_launch = games_sub.add_parser("launch")
+    g_launch.add_argument("id"); g_launch.add_argument("--runner"); g_launch.add_argument("--prefix"); g_launch.add_argument("--no-wait", action="store_true"); g_launch.add_argument("--dry-run", action="store_true")
+    g_desktop = games_sub.add_parser("desktop"); g_desktop.add_argument("id")
+    g_steamopts = games_sub.add_parser("steam-launch-options", help="read or set Steam Launch Options")
+    g_steamopts.add_argument("id")
+    g_steamopts.add_argument("options", nargs="?", help="set options; omit to show current")
+    g_info = games_sub.add_parser("info"); g_info.add_argument("id")
+
+    config = sub.add_parser("config", help="settings")
+    config_sub = config.add_subparsers(dest="action", required=True)
+    config_sub.add_parser("show")
+    c_set = config_sub.add_parser("set"); c_set.add_argument("key"); c_set.add_argument("value")
+    config_sub.add_parser("paths")
+    config_sub.add_parser("edit")
+
+    launchers = sub.add_parser("launchers", help="list installed launcher apps")
+    launchers_sub = launchers.add_subparsers(dest="action", required=True)
+    launchers_sub.add_parser("list")
+
+    minecraft = sub.add_parser("minecraft", help="detect installed Minecraft editions")
+    minecraft_sub = minecraft.add_subparsers(dest="action", required=True)
+    m_list = minecraft_sub.add_parser("list")
+    m_list.add_argument("--edition", choices=["Java", "Bedrock"], help="show only one edition")
+
+    sub.add_parser("doctor", help="sanity check your setup")
+    sub.add_parser("gui", help="launch the GTK interface")
+    return parser
+
+
+HANDLERS: dict[str, Callable[[argparse.Namespace, Context], None]] = {
+    "runners": cmd_runners,
+    "prefixes": cmd_prefixes,
+    "fixes": cmd_fixes,
+    "games": cmd_games,
+    "launchers": cmd_launchers,
+    "minecraft": cmd_minecraft,
+    "config": cmd_config,
+    "doctor": cmd_doctor,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "gui":
+            from .gui import main as gui_main
+
+            return gui_main()
+        ctx = Context(as_json=args.json)
+        HANDLERS[args.command](args, ctx)
+        return 0
+    except EWTError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
