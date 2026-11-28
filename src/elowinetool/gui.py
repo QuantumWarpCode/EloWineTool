@@ -29,6 +29,7 @@ from .drive_manager import (
     propose_remove as propose_drive_remove,
 )
 from .fixes import apply_fix, load_recipes, open_recipe_in_editor, revert_fix, scan_fixes_dir
+from .game_editor import relevant_game_fields
 from .game_fields import build_game_changes, game_config_values, parse_bool
 from .games import ensure_game_prefix, import_apks, import_roms, import_steam, make_game, scan_for_games
 from .launcher import build_game_command, expected_steam_launch_options, launch, run_prefix_tool
@@ -41,7 +42,7 @@ from .lutris_config import (
     propose_change as propose_lutris_change,
 )
 from .minecraft import import_minecraft
-from .models import PREFIX_TYPES, Runner
+from .models import PREFIX_TYPES, PROTON_TYPES, Runner
 from .performance_profiles import (
     SYNC_MODES,
     apply_profile as apply_performance_profile,
@@ -69,6 +70,10 @@ from .prefix_templates import (
 )
 from .prefixes import create_prefix, delete_prefix
 from .program_inventory import program_game, scan_programs
+from .protontricks import (
+    apply_verbs as apply_protontricks_verbs,
+    describe_verbs as describe_protontricks_verbs,
+)
 from .steam_config import (
     apply_options as apply_steam_options,
     propose_changes as propose_steam_changes,
@@ -403,6 +408,7 @@ class App:
         view.set_margin(14)
         view.set_selection_mode(Gtk.SelectionMode.SINGLE)
         view.connect("item-activated", self.on_home_activate)
+        view.connect("button-press-event", self.on_home_button_press)
         scrolled = Gtk.ScrolledWindow()
         scrolled.add(view)
         self.home_view = view
@@ -413,7 +419,13 @@ class App:
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_border_width(8)
-        box.pack_start(Gtk.Label(label="Double-click a cover to launch a game", xalign=0.0), False, False, 0)
+        box.pack_start(
+            Gtk.Label(
+                label="Double-click a cover to launch; right-click for Launch or Edit",
+                xalign=0.0,
+            ),
+            False, False, 0,
+        )
         box.pack_start(scrolled, True, True, 0)
         self.notebook.append_page(box, Gtk.Label(label="Home"))
 
@@ -459,6 +471,31 @@ class App:
         row = self.home_store[path]
         self.launch_game_id(str(row[0]))
 
+    def on_home_button_press(self, view: Any, event: Any) -> bool:
+        """Show a two-item Launch/Edit menu for the cover under the pointer."""
+        if event.button != 3:  # right mouse button only
+            return False
+        hit = view.get_path_at_pos(int(event.x), int(event.y))
+        if not hit:
+            return False
+        path = hit[0] if isinstance(hit, tuple) else hit
+        view.set_cursor(path, None, False)
+        game_id = str(self.home_store[path][0])
+
+        Gtk = self.Gtk
+        menu = Gtk.Menu()
+        for label, callback in (
+            ("Launch", lambda *_: self.launch_game_id(game_id)),
+            ("Edit", lambda *_: self.edit_game_id(game_id)),
+        ):
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", callback)
+            menu.append(item)
+        menu.show_all()
+        menu.popup(None, None, None, None, event.button, event.time)
+        self.home_context_menu = menu
+        return True
+
     # -- Games ---------------------------------------------------------
     def _build_games_tab(self) -> None:
         Gtk = self.Gtk
@@ -479,6 +516,7 @@ class App:
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         for label, callback in (
             ("Add", self.on_add_game), ("Edit", self.on_edit_game), ("Launch", self.on_launch_game),
+            ("Protontricks verbs", self.on_protontricks_verbs),
             ("Desktop entry", self.on_desktop_entry), ("Remove", self.on_remove_game),
         ):
             toolbar.pack_start(self.button(label, callback), False, False, 0)
@@ -495,23 +533,28 @@ class App:
     def _game_dialog(self, game: dict[str, Any] | None = None) -> Any:
         Gtk = self.Gtk
         config = game_config_values(game)
-        dialog = Gtk.Dialog(title="Game", transient_for=self.window, modal=True)
+        dialog = Gtk.Dialog(
+            title="Edit game" if game else "Add game", transient_for=self.window, modal=True,
+        )
         dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OK, Gtk.ResponseType.OK)
         grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
         dialog.get_content_area().add(grid)
+        rows: dict[str, tuple[Any, Any]] = {}
         row = 0
 
-        def labeled(target: Any, label: str, widget: Any, start: int) -> int:
-            target.attach(Gtk.Label(label=label, xalign=1.0), 0, start, 1, 1)
+        def labeled(target: Any, key: str, label: str, widget: Any, start: int) -> int:
+            label_widget = Gtk.Label(label=label, xalign=1.0)
+            target.attach(label_widget, 0, start, 1, 1)
             target.attach(widget, 1, start, 1, 1)
+            rows[key] = (label_widget, widget)
             return start + 1
 
-        def configuration_row(label: str, widget: Any) -> None:
+        def configuration_row(key: str, label: str, widget: Any) -> None:
             nonlocal config_row
-            config_row = labeled(config_grid, label, widget, config_row)
+            config_row = labeled(config_grid, key, label, widget, config_row)
 
         name = Gtk.Entry(text=game["name"] if game else "")
-        row = labeled(grid, "Name", name, row)
+        row = labeled(grid, "name", "Name", name, row)
         current_kind = "apk" if game and game.get("apk") else "rom" if game and game.get("rom") else "exe"
         kind = self.choice_combo(
             [
@@ -521,7 +564,7 @@ class App:
             ],
             current_kind,
         )
-        row = labeled(grid, "Type", kind, row)
+        row = labeled(grid, "kind", "Type", kind, row)
 
         path_button = Gtk.FileChooserButton(title="Select file", action=Gtk.FileChooserAction.OPEN)
         file_filter = Gtk.FileFilter()
@@ -531,15 +574,15 @@ class App:
             current = game.get("exe") or game.get("rom") or game.get("apk")
             if current:
                 path_button.set_filename(current)
-        row = labeled(grid, "File", path_button, row)
+        row = labeled(grid, "path", "File", path_button, row)
         runner = self.choice_combo(self.runner_options(), game.get("runner_id") if game else None)
-        row = labeled(grid, "Runner", runner, row)
+        row = labeled(grid, "runner_id", "Runner", runner, row)
         args = Gtk.Entry(text=game.get("args", "") if game else "")
-        row = labeled(grid, "Arguments", args, row)
+        row = labeled(grid, "args", "Arguments", args, row)
         workdir = Gtk.FileChooserButton(title="Working directory", action=Gtk.FileChooserAction.SELECT_FOLDER)
         if game and game.get("workdir"):
             workdir.set_filename(game["workdir"])
-        row = labeled(grid, "Working dir", workdir, row)
+        row = labeled(grid, "workdir", "Working dir", workdir, row)
         core = self.choice_combo(
             [("", "(auto)")] + [
                 (c["id"], f"{c['name']} - {c['system']}")
@@ -547,7 +590,7 @@ class App:
             ],
             game.get("core_id") if game else None,
         )
-        row = labeled(grid, "RetroArch core", core, row)
+        row = labeled(grid, "core_id", "RetroArch core", core, row)
 
         wrapper_options = [
             ("default", "Use global setting"),
@@ -555,7 +598,7 @@ class App:
             ("off", "Never"),
         ]
         gamescope = self.choice_combo(wrapper_options, config["wrapper_gamescope"])
-        row = labeled(grid, "Gamescope", gamescope, row)
+        row = labeled(grid, "wrapper_gamescope", "Gamescope", gamescope, row)
 
         advanced = Gtk.Expander(label="More per-game settings")
         config_grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
@@ -576,46 +619,82 @@ class App:
         ):
             prefix_options.append((config["prefix_id"], f"{config['prefix_id']} (missing)"))
         prefix = self.choice_combo(prefix_options, config["prefix_id"])
-        configuration_row("Prefix", prefix)
+        configuration_row("prefix_id", "Prefix", prefix)
 
         steam_appid = Gtk.Entry(text=config["steam_appid"])
-        configuration_row("Steam app ID", steam_appid)
+        configuration_row("steam_appid", "Steam app ID", steam_appid)
         via_steam = Gtk.CheckButton(label="Launch through the Steam client")
         via_steam.set_active(config["launch_via_steam"])
-        configuration_row("Steam handoff", via_steam)
+        configuration_row("launch_via_steam", "Steam handoff", via_steam)
+        protontricks = Gtk.CheckButton(label="Launch with Protontricks")
+        protontricks.set_active(config["protontricks"])
+        protontricks.set_tooltip_text(
+            "Use protontricks-launch with this game's Steam app ID (Proton games only)"
+        )
+        configuration_row("protontricks", "Protontricks", protontricks)
         launch_command = Gtk.Entry(text=config["launch_command"])
-        configuration_row("Launch command", launch_command)
+        configuration_row("launch_command", "Launch command", launch_command)
 
         gamemode = self.choice_combo(wrapper_options, config["wrapper_gamemode"])
-        configuration_row("GameMode", gamemode)
+        configuration_row("wrapper_gamemode", "GameMode", gamemode)
         mangohud = self.choice_combo(wrapper_options, config["wrapper_mangohud"])
-        configuration_row("MangoHud", mangohud)
+        configuration_row("wrapper_mangohud", "MangoHud", mangohud)
         gamescope_args = Gtk.Entry(text=config["gamescope_args"])
-        configuration_row("Gamescope args", gamescope_args)
+        configuration_row("gamescope_args", "Gamescope args", gamescope_args)
 
         waydroid_package = Gtk.Entry(text=config["waydroid_package"])
-        configuration_row("Waydroid package", waydroid_package)
+        configuration_row("waydroid_package", "Waydroid package", waydroid_package)
         lepton_context = Gtk.Entry(text=config["lepton_context"])
-        configuration_row("Lepton context", lepton_context)
+        configuration_row("lepton_context", "Lepton context", lepton_context)
         umu_gameid = Gtk.Entry(text=config["umu_gameid"])
-        configuration_row("UMU game ID", umu_gameid)
+        configuration_row("umu_gameid", "UMU game ID", umu_gameid)
 
         env_view = Gtk.TextView()
         env_view.set_size_request(-1, 90)
         env_view.get_buffer().set_text(config["env"])
-        configuration_row("Environment\n(KEY=value per line)", env_view)
+        configuration_row("env", "Environment\n(KEY=value per line)", env_view)
         cover = Gtk.Entry(text=config["cover"])
-        configuration_row("Cover image", cover)
+        configuration_row("cover", "Cover image", cover)
         source = Gtk.Entry(text=config["source"])
-        configuration_row("Source", source)
+        configuration_row("source", "Source", source)
         notes = Gtk.Entry(text=config["notes"])
-        configuration_row("Notes", notes)
+        configuration_row("notes", "Notes", notes)
         controller = Gtk.CheckButton(label="Controller profile handoff (planned)")
         controller.set_sensitive(False)
         controller.set_tooltip_text(planned_slot_note("controller"))
-        configuration_row("", controller)
+        configuration_row("controller", "", controller)
+
+        def current_runner_type() -> str | None:
+            runner_id = runner.get_active_id()
+            return next(
+                (item.type for item in self.ctx.runners if item.id == runner_id), None,
+            )
+
+        def preview_game() -> dict[str, Any]:
+            return dict(game or {}, **{
+                "runner_id": runner.get_active_id(),
+                "source": source.get_text(),
+                "exe": path_button.get_filename() or (game.get("exe") if game else None),
+                "rom": game.get("rom") if game else None,
+                "apk": game.get("apk") if game else None,
+                "launch_command": launch_command.get_text(),
+                "steam_appid": steam_appid.get_text(),
+                "launch_via_steam": via_steam.get_active(),
+                "use_protontricks": protontricks.get_active(),
+            })
+
+        def apply_visibility(*_args: Any) -> None:
+            visible = relevant_game_fields(preview_game(), current_runner_type())
+            for key, (label_widget, widget) in rows.items():
+                show = key in visible
+                label_widget.set_visible(show)
+                widget.set_visible(show)
+
+        for widget in (runner, kind, via_steam, protontricks):
+            widget.connect("changed" if isinstance(widget, self.Gtk.ComboBoxText) else "toggled", apply_visibility)
 
         dialog.show_all()
+        apply_visibility()
         result = dialog.run()
         env_buffer = env_view.get_buffer()
         env_text = env_buffer.get_text(env_buffer.get_start_iter(), env_buffer.get_end_iter(), True)
@@ -630,6 +709,7 @@ class App:
             "prefix_id": prefix.get_active_id() or None,
             "steam_appid": steam_appid.get_text(),
             "launch_via_steam": via_steam.get_active(),
+            "protontricks": protontricks.get_active(),
             "launch_command": launch_command.get_text(),
             "wrapper_gamemode": gamemode.get_active_id() or "default",
             "wrapper_gamescope": gamescope.get_active_id() or "default",
@@ -652,6 +732,16 @@ class App:
         changes = build_game_changes(values, game)
         if changes["launch_via_steam"] and not changes["steam_appid"]:
             raise EWTError("A Steam app ID is required to launch through Steam")
+        if changes["use_protontricks"]:
+            if not changes["steam_appid"]:
+                raise EWTError("A Steam app ID is required for Protontricks")
+            if changes["launch_via_steam"] or changes["launch_command"]:
+                raise EWTError("Protontricks cannot be combined with Steam or launcher handoff")
+            runner = next(
+                (r for r in self.ctx.runners if r.id == values["runner_id"]), None,
+            )
+            if not runner or runner.type not in PROTON_TYPES:
+                raise EWTError("Protontricks requires a Proton runner")
 
         if values["path"]:
             kind = values.get("kind", "exe")
@@ -691,9 +781,11 @@ class App:
 
     def on_edit_game(self, _widget: Any = None) -> None:
         row = self.selected(self.games_view)
-        if not row:
-            return
-        game = self.ctx.store.get_game(row[0])
+        if row:
+            self.edit_game_id(str(row[0]))
+
+    def edit_game_id(self, game_id: str) -> None:
+        game = self.ctx.store.get_game(game_id)
         if not game:
             return
         result, values = self._game_dialog(game)
@@ -747,6 +839,48 @@ class App:
 
         self.async_task(task)
         self.ctx.store.update_game(game["id"], {"last_launched": now_iso()})
+
+    def on_protontricks_verbs(self, _widget: Any = None) -> None:
+        row = self.selected(self.games_view)
+        if not row:
+            return
+        game = self.ctx.store.get_game(row[0])
+        if not game:
+            return
+        runner = next((r for r in self.ctx.runners if r.id == game.get("runner_id")), None)
+        if runner and runner.type not in PROTON_TYPES:
+            self.show_error("Protontricks verbs are only available for Proton games")
+            return
+        text = self._ask_text(
+            "Protontricks verbs", "Winetricks verbs to apply (space separated)",
+        )
+        if not text:
+            return
+        try:
+            verbs = normalize_verbs([text])
+            preview = describe_protontricks_verbs(game, verbs, self.ctx.tools)
+        except EWTError as exc:
+            self.show_error(exc)
+            return
+        if not self.confirm_changes(preview):
+            return
+
+        def task() -> None:
+            try:
+                proc = apply_protontricks_verbs(game, verbs, self.ctx.tools, log=self.log)
+                detail = (proc.stdout or "") + (proc.stderr or "")
+                self.GLib.idle_add(
+                    self.log,
+                    detail.strip() or f"Protontricks finished (status {proc.returncode})",
+                )
+                if proc.returncode != 0:
+                    self.GLib.idle_add(
+                        self.show_error, f"Protontricks exited with status {proc.returncode}",
+                    )
+            except EWTError as exc:
+                self.GLib.idle_add(self.show_error, str(exc))
+
+        self.async_task(task)
 
     def on_desktop_entry(self, _widget: Any = None) -> None:
         row = self.selected(self.games_view)

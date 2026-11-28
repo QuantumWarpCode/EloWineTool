@@ -22,6 +22,7 @@ from elowinetool.cli import (  # noqa: E402
     cmd_backup,
     cmd_drives,
     cmd_games,
+    cmd_protontricks,
     cmd_lutris,
     cmd_prefixes,
     cmd_profiles,
@@ -63,6 +64,7 @@ from elowinetool.fixes import (  # noqa: E402
     save_recipe,
     scan_fixes_dir,
 )
+from elowinetool.game_editor import is_steam_game, relevant_game_fields  # noqa: E402
 from elowinetool.game_fields import (  # noqa: E402
     build_game_changes,
     game_config_values,
@@ -280,6 +282,7 @@ class TestGameConfigFields(unittest.TestCase):
                 id="game",
                 values=[
                     "launch_via_steam=false",
+                    "protontricks=true",
                     'wrappers={"gamescope":"false","gamemode":true}',
                     'env={"DXVK_HUD":"1"}',
                     "launch_command=lutris rungameid 12",
@@ -289,6 +292,7 @@ class TestGameConfigFields(unittest.TestCase):
             cmd_games(args, ctx)
             game = store.get_game("game")
             self.assertIs(game["launch_via_steam"], False)
+            self.assertIs(game["use_protontricks"], True)
             self.assertIs(game["wrappers"]["gamescope"], False)
             self.assertIs(game["wrappers"]["gamemode"], True)
             self.assertEqual(game["env"], {"DXVK_HUD": "1"})
@@ -307,6 +311,7 @@ class TestGameConfigFields(unittest.TestCase):
             exe="/game.exe",
             prefix_id="game-prefix",
             launch_via_steam=True,
+            use_protontricks=True,
             steam_appid="221640",
             launch_command=["lutris", "rungameid", "7"],
             wrappers={"gamemode": False, "gamescope": True, "mangohud": True},
@@ -320,6 +325,7 @@ class TestGameConfigFields(unittest.TestCase):
             notes="Handoff entry",
         )
         values = game_config_values(game)
+        self.assertIs(values["protontricks"], True)
         self.assertEqual(values["wrapper_gamescope"], "on")
         self.assertEqual(values["env"], "APP_WANTS_FLATSCREEN=false")
         values["launch_via_steam"] = False
@@ -327,6 +333,7 @@ class TestGameConfigFields(unittest.TestCase):
         values["env"] = "APP_WANTS_FLATSCREEN=false\nDXVK_HUD=1"
         changes = build_game_changes(values, game)
         self.assertIs(changes["launch_via_steam"], False)
+        self.assertIs(changes["use_protontricks"], True)
         self.assertEqual(changes["prefix_id"], "game-prefix")
         self.assertEqual(changes["steam_appid"], "221640")
         self.assertEqual(changes["launch_command"], ["lutris", "rungameid", "7"])
@@ -357,6 +364,43 @@ class TestGameConfigFields(unittest.TestCase):
     def test_gui_environment_editor_rejects_invalid_lines(self):
         with self.assertRaisesRegex(EWTError, "KEY=value"):
             parse_env_text("DXVK_HUD")
+
+
+class TestGameEditorFields(unittest.TestCase):
+    def test_steam_fields_are_hidden_for_plain_wine_games(self):
+        fields = relevant_game_fields(
+            {"source": "scan", "prefix_id": "wine-prefix"}, "wine"
+        )
+        self.assertIn("prefix_id", fields)
+        self.assertNotIn("steam_appid", fields)
+        self.assertNotIn("launch_via_steam", fields)
+        self.assertNotIn("protontricks", fields)
+        self.assertFalse(is_steam_game({"source": "scan"}, "wine"))
+
+    def test_steam_import_shows_app_id_but_not_prefix(self):
+        game = {"source": "steam", "steam_appid": "221640"}
+        fields = relevant_game_fields(game, "steam")
+        self.assertIn("steam_appid", fields)
+        self.assertIn("launch_via_steam", fields)
+        self.assertNotIn("prefix_id", fields)
+
+    def test_proton_game_gets_prefix_app_id_and_protontricks(self):
+        game = {"source": "steam", "steam_appid": "221640"}
+        fields = relevant_game_fields(game, "proton")
+        self.assertIn("prefix_id", fields)
+        self.assertIn("steam_appid", fields)
+        self.assertIn("umu_gameid", fields)
+        self.assertIn("protontricks", fields)
+        self.assertTrue(is_steam_game({"source": "scan"}, "proton"))
+
+    def test_runner_specific_fields_are_isolated(self):
+        self.assertIn("core_id", relevant_game_fields({}, "retroarch"))
+        self.assertNotIn("prefix_id", relevant_game_fields({}, "retroarch"))
+        self.assertIn("waydroid_package", relevant_game_fields({}, "waydroid"))
+        self.assertIn("lepton_context", relevant_game_fields({}, "lepton"))
+        self.assertIn("launch_command", relevant_game_fields(
+            {"launch_command": ["lutris", "rungameid", "7"]}, "wine"
+        ))
 
 
 class TestPathsMigration(unittest.TestCase):
@@ -782,6 +826,31 @@ class TestLauncher(unittest.TestCase):
         self.assertEqual(env["STEAM_COMPAT_DATA_PATH"], prefix["path"])
         self.assertEqual(env["STEAM_COMPAT_APP_ID"], "123")
         self.assertIn("STEAM_COMPAT_INSTALL_PATH", env)
+
+    def test_protontricks_launch_command_bypasses_managed_prefix(self):
+        game = {
+            "name": "Game", "exe": str(self.exe), "args": '--windowed "safe args"',
+            "steam_appid": "221640", "use_protontricks": True, "env": {},
+        }
+        prefix = {"id": "p", "name": "p", "path": str(self.root / "prefix"), "arch": "win64"}
+        tools = {**self.tools, "protontricks-launch": "/usr/bin/protontricks-launch"}
+        argv, env, _ = build_game_command(game, self.proton, prefix, self.settings, tools)
+        self.assertEqual(
+            argv,
+            ["/usr/bin/protontricks-launch", "--appid", "221640", str(self.exe), "--windowed", "safe args"],
+        )
+        self.assertNotIn("WINEPREFIX", env)
+        self.assertNotIn("STEAM_COMPAT_DATA_PATH", env)
+        self.assertEqual(env["SteamAppId"], "221640")
+
+    def test_protontricks_cannot_combine_with_steam_handoff(self):
+        game = {
+            "name": "Game", "exe": str(self.exe), "steam_appid": "221640",
+            "use_protontricks": True, "launch_via_steam": True, "env": {},
+        }
+        tools = {**self.tools, "protontricks-launch": "/usr/bin/protontricks-launch"}
+        with self.assertRaisesRegex(EWTError, "cannot be combined"):
+            build_game_command(game, self.proton, None, self.settings, tools)
 
     def test_retroarch_command(self):
         game = {"name": "Game", "rom": str(self.exe), "core_id": "mesen", "args": "", "env": {}}
@@ -3165,6 +3234,60 @@ class TestNewCliCommands(unittest.TestCase):
         self.assertTrue(args.yes)
         args = parser.parse_args(["launchers", "config", "--launcher", "lutris"])
         self.assertEqual(args.launchers, ["lutris"])
+
+    def test_parser_accepts_protontricks_commands(self):
+        parser = build_parser()
+        args = parser.parse_args(["protontricks", "verbs", "game", "d3dx9", "--dry-run"])
+        self.assertEqual(args.command, "protontricks")
+        self.assertEqual(args.action, "verbs")
+        self.assertEqual(args.verbs, ["d3dx9"])
+        self.assertTrue(args.dry_run)
+        args = parser.parse_args([
+            "protontricks", "launch", "game", "--exe", "/tmp/game.exe",
+            "--args=--windowed", "--dry-run",
+        ])
+        self.assertEqual(args.action, "launch")
+        self.assertEqual(args.exe, "/tmp/game.exe")
+        self.assertEqual(args.game_args, "--windowed")
+        args = parser.parse_args([
+            "games", "add", "Game", "--exe", "/tmp/game.exe", "--protontricks",
+        ])
+        self.assertTrue(args.protontricks)
+
+    def test_cli_protontricks_dry_run_previews_without_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "Game.exe"
+            exe.write_bytes(b"exe")
+            store = Store(Paths(root / "config", root / "data"))
+            store.add_game(make_game(
+                "Game", runner_id="proton-test", exe=str(exe), steam_appid="221640",
+            ))
+            emitted: list[Any] = []
+            ctx = SimpleNamespace(
+                store=store,
+                tools={
+                    "protontricks": "/usr/bin/protontricks",
+                    "protontricks-launch": "/usr/bin/protontricks-launch",
+                },
+                emit=lambda data, _text: emitted.append(data),
+            )
+            cmd_protontricks(
+                SimpleNamespace(
+                    action="verbs", id="game", verbs=["d3dx9", "vcrun2022"],
+                    set_id=None, dry_run=True, yes=False,
+                ),
+                ctx,
+            )
+            self.assertIn("/usr/bin/protontricks 221640 d3dx9 vcrun2022", emitted[-1]["command"])
+            cmd_protontricks(
+                SimpleNamespace(
+                    action="launch", id="game", exe=None, game_args=None,
+                    runner=None, no_wait=False, dry_run=True, yes=False,
+                ),
+                ctx,
+            )
+            self.assertNotIn("pid", emitted[-1])
 
     def test_cli_prefix_config_edit_persists(self):
         with tempfile.TemporaryDirectory() as tmp:

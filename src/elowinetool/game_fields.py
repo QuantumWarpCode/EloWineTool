@@ -85,7 +85,7 @@ def parse_launch_command(value: Any) -> list[str]:
 
 def parse_edit_value(key: str, value: Any) -> Any:
     """Convert one ``games edit key=value`` argument to its stored type."""
-    if key == "launch_via_steam":
+    if key in {"launch_via_steam", "protontricks"}:
         return parse_bool(value, key)
     if key in {"env", "wrappers"}:
         parsed = _parse_object(value, key) if isinstance(value, str) else value
@@ -101,7 +101,8 @@ def parse_game_edits(values: list[str]) -> dict[str, Any]:
         if "=" not in pair:
             raise EWTError(f"Expected key=value, got {pair!r}")
         key, raw = pair.split("=", 1)
-        changes[key] = parse_edit_value(key, raw)
+        stored_key = "use_protontricks" if key == "protontricks" else key
+        changes[stored_key] = parse_edit_value(key, raw)
     return changes
 
 
@@ -153,6 +154,7 @@ def game_config_values(game: dict[str, Any] | None = None) -> dict[str, Any]:
     values: dict[str, Any] = {
         "prefix_id": str(game.get("prefix_id") or ""),
         "launch_via_steam": _as_bool(game.get("launch_via_steam")),
+        "protontricks": _as_bool(game.get("use_protontricks")),
         "steam_appid": str(game.get("steam_appid") or ""),
         "launch_command": _command_text(game.get("launch_command")),
         "waydroid_package": str(game.get("waydroid_package") or ""),
@@ -186,6 +188,7 @@ def build_game_changes(
         key: _optional(values.get(key)) for key in STRING_FIELDS
     }
     changes["launch_via_steam"] = _as_bool(values.get("launch_via_steam"))
+    changes["use_protontricks"] = _as_bool(values.get("protontricks"))
     changes["launch_command"] = parse_launch_command(values.get("launch_command", "")) or None
     changes["gamescope_args"] = _optional(values.get("gamescope_args"))
     changes["env"] = parse_env_text(str(values.get("env") or ""))

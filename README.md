@@ -167,7 +167,8 @@ ewt --json games list
 | Winetricks | `ewt verbs list --search d3dx9`, `ewt verbs save "DX 9" d3dx9 dxvk`, `ewt verbs sets`, `ewt verbs apply <prefix-id> --set <set-id> --dry-run`, `ewt prefixes winetricks <prefix-id> vcrun2022 --dry-run` |
 | Templates | `ewt templates list`, `ewt templates save "My profile" --from <prefix-id> --set <set-id>`, `ewt templates info <id>`, `ewt templates apply <prefix-id> <template-id> --dry-run`, `ewt templates clone <prefix-id> "Copy" --dry-run`, `ewt templates remove <id>` |
 | Prefix EXE | `ewt prefixes run <prefix-id> /path/game.exe --args=--windowed --dry-run`, `ewt prefixes run <prefix-id> /path/game.exe --no-wait`, `ewt prefixes shortcut <prefix-id> /path/game.exe --name "My Game"` |
-| Games | `ewt games list`, `ewt games add "My Game" --exe /path/game.exe --runner wine-system`, `ewt games edit <id> args=-windowed`, `ewt games info <id>`, `ewt games remove <id>` |
+| Games | `ewt games list`, `ewt games add "My Game" --exe /path/game.exe --runner wine-system`, `ewt games edit <id> protontricks=true`, `ewt games info <id>`, `ewt games remove <id>` |
+| Protontricks | `ewt protontricks verbs <game-id> d3dx9 vcrun2022 --dry-run`, `ewt protontricks verbs <game-id> --set <set-id> --yes`, `ewt protontricks launch <game-id> --dry-run`, `ewt protontricks launch <game-id> --exe /path/game.exe --yes` |
 | Import/scan | `ewt games import-steam`, `ewt games import-launchers`, `ewt games import-minecraft`, `ewt games import-roms ~/ROMs`, `ewt games import-apks ~/Downloads`, `ewt games scan ~/Games/Wine` |
 | Launch | `ewt games launch <id> --dry-run`, `ewt games launch <id>`, `ewt games launch <id> --no-wait`, `ewt games desktop <id>` |
 | Steam options | `ewt games steam-launch-options <id>`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%' --dry-run`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%' --yes` |
@@ -181,16 +182,16 @@ ewt --json games list
 | Config | `ewt config show`, `ewt config set preferences.gamemode true`, `ewt config edit`, `ewt config paths` |
 | Other | `ewt launchers list`, `ewt minecraft list`, `ewt doctor`, `ewt gui`, `ewt --version` |
 
-External config writes to Steam, Lutris, prefix drive mappings, performance profiles and imported libraries always show a preview first. In an interactive terminal you are prompted to confirm; in scripts pass `--yes` after reviewing the preview, or use `--dry-run` to print it without writing. Every confirmed write creates a timestamped `.ewt-*.bak` backup beside the original file. Prefix backups and exported config profiles go only to a location you choose outside the repository.
+External config writes to Steam, Lutris, prefix drive mappings, performance profiles, Protontricks actions and imported libraries always show a preview first. In an interactive terminal you are prompted to confirm; in scripts pass `--yes` after reviewing the preview, or use `--dry-run` to print it without writing. Every confirmed write creates a timestamped `.ewt-*.bak` backup beside the original file. Prefix backups and exported config profiles go only to a location you choose outside the repository.
 
-`ewt games add` supports `--exe`, `--rom`, `--apk`, `--runner`, `--steam-appid`, `--game-args`, `--workdir`, `--core` and `--notes`.
+`ewt games add` supports `--exe`, `--rom`, `--apk`, `--runner`, `--steam-appid`, `--game-args`, `--workdir`, `--core`, `--notes` and `--protontricks`.
 
 ## GUI
 
 `ewt gui` opens these tabs:
 
-- **Home** — cover grid; double-click a cover to launch.
-- **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. The edit dialog has a **Gamescope** selector on the main form and **More per-game settings** for prefix, Steam handoff, launch command, wrapper overrides, environment variables, platform IDs, cover, source and notes.
+- **Home** — cover grid; double-click a cover to launch, or right-click it for a **Launch** / **Edit** menu.
+- **Games** — add, edit, launch, apply Protontricks verbs, create desktop entries and remove games; double-click to launch. The edit dialog shows only settings relevant to the selected runner: Steam app IDs for Steam games, prefixes for Wine/Proton, RetroArch cores for RetroArch, Android fields for Waydroid/Lepton, and launcher handoffs for imported launcher entries. Hidden fields keep their stored values.
 - **Launchers** — inventory of launcher apps/storefront clients with metadata import.
 - **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters.
 - **Prefixes** — a **Prefixes** page with prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser**, **Run EXE** and **Shortcut** for managed prefixes, plus **Templates**, **Health** (read-only diagnostics), **Programs**, **Drives** and **Backup** sub-tabs.
@@ -215,6 +216,12 @@ Scope-expanding plan items (Lutris install scripts, PlayOnLinux online installer
 Prefix templates capture architecture, runner, and the same config fields as **Configure**, with an optional saved verb set. Applying a template updates only those metadata fields; pending winetricks verbs are listed but never installed by that action — use the Verb browser to install them with its existing dry-run/confirm flow. Cloning creates a fresh metadata record whose prefix directory is created on first use; no prefix files are copied. Both operations refuse Steam- and Lutris-owned prefixes.
 
 **Run EXE** and **Shortcut** in the Prefixes toolbar work only on EloWineTool-managed prefixes with a Wine or Proton runner. Running an EXE shows the exact command before asking for confirmation and logs output like a normal game launch. Shortcuts call `ewt prefixes run` so they inherit the same prefix, runner, and environment. Use `--args=--flag` on the CLI when arguments start with a dash.
+
+### Protontricks
+
+For Proton games with a Steam app ID, the game editor offers a **Launch with Protontricks** option. Normal launch then uses `protontricks-launch --appid <id> <exe>` instead of calling Proton directly; Steam handoff and launcher handoff are mutually exclusive with it. The Games toolbar also has **Protontricks verbs**, and the CLI provides `ewt protontricks verbs` and `ewt protontricks launch`. All three preview the exact command and require confirmation before doing anything.
+
+Protontricks is not bundled or installed by EloWineTool. It is used only when `protontricks`/`protontricks-launch` are already available on the host; verb downloads and installs remain the user's explicit action inside the confirmed Winetricks flow.
 
 ### Prefix health
 

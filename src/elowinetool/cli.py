@@ -89,6 +89,11 @@ from .prefix_templates import (
 )
 from .prefixes import create_prefix, delete_prefix
 from .program_inventory import describe_programs, program_game, scan_programs
+from .protontricks import (
+    apply_verbs as apply_protontricks_verbs,
+    describe_launch as describe_protontricks_launch,
+    describe_verbs as describe_protontricks_verbs,
+)
 from .settings import Settings
 from .steam_config import apply_options as apply_steam_options, propose_changes as propose_steam_changes
 from .store import Store
@@ -631,6 +636,7 @@ def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
             workdir=args.workdir or "",
             notes=args.notes or "",
             core_id=args.core,
+            use_protontricks=args.protontricks,
         )
         appid_runners = {"steam", *STEAM_TOOL_TYPES}
         if not any((game["exe"], game["rom"], game["apk"])):
@@ -860,6 +866,67 @@ def cmd_verbs(args: argparse.Namespace, ctx: Context) -> None:
     elif action == "remove-set":
         ctx.store.remove_verb_set(args.id)
         ctx.emit({"removed": args.id}, f"Removed verb set {args.id}")
+
+
+def cmd_protontricks(args: argparse.Namespace, ctx: Context) -> None:
+    """Apply Protontricks verbs or launch an EXE through Protontricks."""
+    game = _game_by_id(ctx, args.id)
+    action = args.action
+
+    if action == "verbs":
+        if args.set_id:
+            saved = ctx.store.get_verb_set(args.set_id)
+            if not saved:
+                raise EWTError(f"Unknown verb set {args.set_id!r}")
+            verbs = normalize_verbs(saved.get("verbs", []))
+        else:
+            verbs = normalize_verbs(args.verbs or [])
+        preview = describe_protontricks_verbs(game, verbs, ctx.tools)
+        if args.dry_run:
+            ctx.emit(
+                {"game": game["id"], "appid": game.get("steam_appid"), "verbs": verbs, "command": preview},
+                preview,
+            )
+            return
+        confirm_changes(args, preview)
+        proc = apply_protontricks_verbs(game, verbs, ctx.tools)
+        output = (proc.stdout or "") + (proc.stderr or "")
+        ctx.emit(
+            {"verbs": verbs, "returncode": proc.returncode, "output": output},
+            output.strip() or f"Protontricks completed (status {proc.returncode})",
+        )
+        if proc.returncode != 0:
+            raise EWTError(f"Protontricks exited with status {proc.returncode}")
+        return
+
+    exe = args.exe or game.get("exe") or game.get("rom")
+    game_args = args.game_args if args.game_args is not None else game.get("args", "")
+    preview = describe_protontricks_launch(game, exe, game_args, ctx.tools)
+    if args.dry_run:
+        ctx.emit(
+            {"game": game["id"], "appid": game.get("steam_appid"), "command": preview},
+            preview,
+        )
+        return
+    confirm_changes(args, preview)
+    runner = ctx.runner(args.runner, game=game)
+    launch_game = dict(
+        game,
+        exe=exe,
+        args=game_args,
+        use_protontricks=True,
+        launch_via_steam=False,
+        launch_command=None,
+    )
+    proc = launch(
+        launch_game, runner, None, ctx.settings, ctx.paths, ctx.tools,
+        wait=not args.no_wait,
+        log_callback=(lambda _: None) if ctx.as_json else None,
+    )
+    ctx.emit(
+        {"command": preview, "pid": getattr(proc, "pid", None)},
+        f"Launched {game['name']} through Protontricks",
+    )
 
 
 def cmd_templates(args: argparse.Namespace, ctx: Context) -> None:
@@ -1200,6 +1267,7 @@ def build_parser() -> argparse.ArgumentParser:
     g_add = games_sub.add_parser("add")
     g_add.add_argument("name"); g_add.add_argument("--exe"); g_add.add_argument("--rom"); g_add.add_argument("--apk")
     g_add.add_argument("--runner"); g_add.add_argument("--steam-appid"); g_add.add_argument("--game-args", dest="game_args"); g_add.add_argument("--workdir"); g_add.add_argument("--core"); g_add.add_argument("--notes")
+    g_add.add_argument("--protontricks", action="store_true", help="launch this Proton game through Protontricks")
     g_edit = games_sub.add_parser("edit"); g_edit.add_argument("id"); g_edit.add_argument("values", nargs="+", help="key=value pairs")
     g_remove = games_sub.add_parser("remove"); g_remove.add_argument("id")
     g_scan = games_sub.add_parser("scan"); g_scan.add_argument("directory")
@@ -1241,6 +1309,19 @@ def build_parser() -> argparse.ArgumentParser:
     v_apply = verbs_sub.add_parser("apply"); v_apply.add_argument("id"); v_apply.add_argument("verbs", nargs="*"); v_apply.add_argument("--set", dest="set_id"); v_apply.add_argument("--runner"); v_apply.add_argument("--dry-run", action="store_true"); v_apply.add_argument("--tool")
     v_remove = verbs_sub.add_parser("remove-set"); v_remove.add_argument("id")
 
+    protontricks = sub.add_parser("protontricks", help="use Protontricks with Steam Proton games")
+    protontricks_sub = protontricks.add_subparsers(dest="action", required=True)
+    pt_verbs = protontricks_sub.add_parser("verbs", help="apply winetricks verbs through Protontricks")
+    pt_verbs.add_argument("id"); pt_verbs.add_argument("verbs", nargs="*")
+    pt_verbs.add_argument("--set", dest="set_id", help="use a saved verb set")
+    pt_verbs.add_argument("--dry-run", action="store_true")
+    pt_verbs.add_argument("--yes", action="store_true", help="confirm the previewed action")
+    pt_launch = protontricks_sub.add_parser("launch", help="run an EXE through protontricks-launch")
+    pt_launch.add_argument("id"); pt_launch.add_argument("--exe"); pt_launch.add_argument("--args", dest="game_args")
+    pt_launch.add_argument("--runner"); pt_launch.add_argument("--no-wait", action="store_true")
+    pt_launch.add_argument("--dry-run", action="store_true")
+    pt_launch.add_argument("--yes", action="store_true", help="confirm the previewed action")
+
     templates = sub.add_parser("templates", help="save, apply and clone prefix profiles")
     templates_sub = templates.add_subparsers(dest="action", required=True)
     templates_sub.add_parser("list")
@@ -1281,6 +1362,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace, Context], None]] = {
     "games": cmd_games,
     "launchers": cmd_launchers,
     "verbs": cmd_verbs,
+    "protontricks": cmd_protontricks,
     "templates": cmd_templates,
     "lutris": cmd_lutris,
     "minecraft": cmd_minecraft,

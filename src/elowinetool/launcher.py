@@ -215,6 +215,36 @@ def _wrappers(
     return wrappers
 
 
+def protontricks_launch_argv(
+    game: dict[str, Any],
+    exe: str | None,
+    args: str | None,
+    tools: dict[str, str],
+) -> list[str]:
+    """Build a ``protontricks-launch`` command for a Steam Proton game."""
+    appid = str(game.get("steam_appid") or "").strip()
+    if not appid or appid == "0":
+        raise EWTError(
+            f"Game {game.get('name')} needs a Steam app ID for Protontricks"
+        )
+    tool = tools.get("protontricks-launch")
+    if not tool:
+        raise EWTError(
+            "protontricks-launch was not found; install Protontricks before using this option"
+        )
+    target_raw = exe or game.get("exe") or game.get("rom")
+    if not target_raw:
+        raise EWTError(f"Game {game.get('name')} has no executable configured")
+    target = expand(target_raw)
+    if not target.exists():
+        raise EWTError(f"Executable not found: {target}")
+    try:
+        extra = shlex.split(str(args if args is not None else game.get("args") or ""))
+    except ValueError as exc:
+        raise EWTError(f"Invalid game arguments: {exc}") from exc
+    return [tool, "--appid", appid, str(target), *extra]
+
+
 def build_game_command(
     game: dict[str, Any],
     runner: Runner,
@@ -231,6 +261,23 @@ def build_game_command(
     env = runner_env(runner, prefix, game, settings)
     args = shlex.split(str(game.get("args", "")))
     workdir = str(expand(game["workdir"])) if game.get("workdir") else None
+
+    # Protontricks resolves the prefix from the Steam app ID and sets up Proton
+    # itself. A handoff or an EloWineTool-managed prefix would conflict with it.
+    if game.get("use_protontricks"):
+        if runner.type not in PROTON_TYPES:
+            raise EWTError("Protontricks requires a Proton runner")
+        if game.get("launch_via_steam") or game.get("launch_command"):
+            raise EWTError(
+                "Protontricks cannot be combined with Steam or launcher handoff"
+            )
+        argv = protontricks_launch_argv(game, game.get("exe"), game.get("args"), tools)
+        proton_env = {
+            key: value for key, value in env.items()
+            if key not in {"WINEPREFIX", "STEAM_COMPAT_DATA_PATH", "STEAM_COMPAT_INSTALL_PATH"}
+        }
+        proton_env["SteamAppId"] = str(game.get("steam_appid") or "0")
+        return argv, proton_env, workdir
 
     # Some imported games must be handed back to their original launcher so it
     # can apply its own Wine/Proton prefix and environment. This is not a new

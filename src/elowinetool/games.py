@@ -101,6 +101,7 @@ def make_game(
         "wrappers": {},
         "launch_command": None,
         "launch_via_steam": False,
+        "use_protontricks": False,
         "fixes": [],
         "source": source,
         "notes": "",
