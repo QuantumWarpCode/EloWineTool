@@ -10,24 +10,38 @@ from typing import Any, Callable
 from . import __version__
 from .catalog import filter_runners
 from .cli import Context, create_desktop_entry
+from .config_bridge import apply_changes, preview_changes
 from .covers import COVER_SIZE, cover_path, ensure_covers
 from .fixes import apply_fix, load_recipes, open_recipe_in_editor, revert_fix, scan_fixes_dir
-from .game_fields import build_game_changes, game_config_values
+from .game_fields import build_game_changes, game_config_values, parse_bool
 from .games import ensure_game_prefix, import_apks, import_roms, import_steam, make_game, scan_for_games
 from .launcher import build_game_command, expected_steam_launch_options, launch, run_prefix_tool
+from .launcher_config import describe_view, views as launcher_config_views
 from .launchers import LAUNCHERS, detect_launchers, import_launchers, launch_launcher
+from .lutris_config import (
+    apply_config as apply_lutris_config,
+    describe as describe_lutris_config,
+    list_configs as lutris_configs,
+    propose_change as propose_lutris_change,
+)
 from .minecraft import import_minecraft
 from .models import PREFIX_TYPES, Runner
+from .prefix_fields import PREFIX_CONFIG_CHOICES, build_prefix_changes, prefix_config_values
 from .prefixes import create_prefix, delete_prefix
+from .steam_config import (
+    apply_options as apply_steam_options,
+    propose_changes as propose_steam_changes,
+    propose_mapping_changes as propose_steam_mapping_changes,
+)
 from .updater import UpdatePackage, UpdateResult, download_update, install_update
 from .utils import (
     EWTError,
     describe_command,
     now_iso,
-    set_steam_launch_options,
     steam_is_running,
     steam_launch_options,
 )
+from .winetricks import apply_verbs, describe_apply, list_verbs, normalize_verbs, save_verb_set
 
 
 def game_row(game: dict[str, Any], runner: Runner | None) -> list[str]:
@@ -98,6 +112,7 @@ class App:
         self._build_launchers_tab()
         self._build_runners_tab()
         self._build_prefixes_tab()
+        self._build_config_tab()
         self._build_fixes_tab()
         self._build_settings_tab()
 
@@ -147,6 +162,61 @@ class App:
         dialog.run()
         dialog.destroy()
 
+    def confirm_changes(self, preview: str) -> bool:
+        """Show a scrollable diff and ask before writing external config."""
+        Gtk = self.Gtk
+        dialog = Gtk.Dialog(
+            title="Confirm configuration changes", transient_for=self.window, modal=True,
+        )
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+        )
+        label = Gtk.Label(
+            label="Review the diff. A timestamped backup will be created before writing.",
+            xalign=0.0,
+        )
+        label.set_line_wrap(True)
+        view = Gtk.TextView()
+        view.set_editable(False)
+        view.set_wrap_mode(Gtk.WrapMode.WORD)
+        view.get_buffer().set_text(preview or "(no changes)")
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(view)
+        scrolled.set_min_content_height(240)
+        content = dialog.get_content_area()
+        content.add(label)
+        content.add(scrolled)
+        dialog.set_default_size(760, 520)
+        dialog.show_all()
+        result = dialog.run()
+        dialog.destroy()
+        return result == Gtk.ResponseType.OK
+
+    def _ask_text(self, title: str, label: str, default: str = "") -> str | None:
+        Gtk = self.Gtk
+        dialog = Gtk.Dialog(title=title, transient_for=self.window, modal=True)
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+        )
+        entry = Gtk.Entry(text=default)
+        entry.set_width_chars(40)
+        content = dialog.get_content_area()
+        content.add(Gtk.Label(label=label, xalign=0.0))
+        content.add(entry)
+        dialog.show_all()
+        result = dialog.run()
+        text = entry.get_text().strip()
+        dialog.destroy()
+        return text if result == Gtk.ResponseType.OK and text else None
+
+    @staticmethod
+    def _buffer_text(view: Any) -> str:
+        buffer = view.get_buffer()
+        start, end = buffer.get_bounds()
+        return buffer.get_text(start, end, True)
+
     def button(self, label: str, callback: Callable[[Any], None]) -> Any:
         widget = self.Gtk.Button(label=label)
         widget.connect("clicked", callback)
@@ -189,6 +259,7 @@ class App:
         self.refresh_launchers()
         self.refresh_runners()
         self.refresh_prefixes()
+        self.refresh_config()
         self.refresh_fixes()
         self.refresh_settings()
 
@@ -822,8 +893,10 @@ class App:
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         for label, callback in (
             ("Create", self.on_create_prefix), ("Delete", self.on_delete_prefix),
+            ("Configure", self.on_prefix_config),
             ("winecfg", self.on_prefix_tool("winecfg")),
             ("regedit", self.on_prefix_tool("regedit")),
+            ("Verb browser", self.on_prefix_verb_browser),
             ("winetricks", self.on_prefix_winetricks),
             ("Repair", self.on_prefix_tool("repair")),
         ):
@@ -909,31 +982,438 @@ class App:
 
         return handler
 
-    def on_prefix_winetricks(self, _widget: Any = None) -> None:
+    def on_prefix_config(self, _widget: Any = None) -> None:
         prefix = self._selected_prefix()
         if not prefix:
             return
-        dialog = self.Gtk.Dialog(title="winetricks verbs", transient_for=self.window, modal=True)
-        dialog.add_buttons(self.Gtk.STOCK_CANCEL, self.Gtk.ResponseType.CANCEL, self.Gtk.STOCK_OK, self.Gtk.ResponseType.OK)
-        entry = self.Gtk.Entry()
-        dialog.get_content_area().add(self.Gtk.Label(label="Verbs (space separated)", xalign=1.0))
-        dialog.get_content_area().add(entry)
+        Gtk = self.Gtk
+        values = prefix_config_values(prefix)
+        dialog = Gtk.Dialog(title=f"Configure {prefix['name']}", transient_for=self.window, modal=True)
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+        )
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
+        dialog.get_content_area().add(grid)
+
+        windows = Gtk.Entry(text=values["windows_version"])
+        windows.set_placeholder_text("win10, win81, win8, win7 or blank")
+        dll_overrides = Gtk.Entry(text=values["dll_overrides"])
+        renderer = self.choice_combo(
+            [(item, item) for item in PREFIX_CONFIG_CHOICES["renderer"]], values["renderer"],
+        )
+        audio = self.choice_combo(
+            [(item, item) for item in PREFIX_CONFIG_CHOICES["audio"]], values["audio"],
+        )
+        fsync = self.choice_combo(
+            [(item, item) for item in PREFIX_CONFIG_CHOICES["fsync"]], values["fsync"],
+        )
+        dxvk = Gtk.CheckButton(label="DXVK")
+        dxvk.set_active(bool(values["dxvk"]))
+        vkd3d = Gtk.CheckButton(label="VKD3D")
+        vkd3d.set_active(bool(values["vkd3d"]))
+        virtual_desktop = Gtk.Entry(text=values["virtual_desktop"])
+        env_view = Gtk.TextView()
+        env_view.get_buffer().set_text(values["env"])
+        env_scrolled = Gtk.ScrolledWindow()
+        env_scrolled.add(env_view)
+        env_scrolled.set_min_content_height(100)
+        notes = Gtk.Entry(text=values["notes"])
+
+        rows = [
+            ("Windows version", windows), ("DLL overrides", dll_overrides),
+            ("Renderer", renderer), ("Audio", audio), ("Sync", fsync),
+            ("", dxvk), ("", vkd3d), ("Virtual desktop", virtual_desktop),
+            ("Environment", env_scrolled), ("Notes", notes),
+        ]
+        for index, (label, widget) in enumerate(rows):
+            grid.attach(Gtk.Label(label=label, xalign=1.0), 0, index, 1, 1)
+            grid.attach(widget, 1, index, 1, 1)
         dialog.show_all()
         result = dialog.run()
-        text = entry.get_text().strip()
-        dialog.destroy()
-        if result != self.Gtk.ResponseType.OK or not text:
+        if result != Gtk.ResponseType.OK:
+            dialog.destroy()
             return
-        runner = next((r for r in self.ctx.runners if r.id == prefix.get("runner_id")), None)
-        if not runner:
+        edits = {
+            "windows_version": windows.get_text(),
+            "dll_overrides": dll_overrides.get_text(),
+            "renderer": renderer.get_active_id() or "auto",
+            "audio": audio.get_active_id() or "auto",
+            "fsync": fsync.get_active_id() or "auto",
+            "dxvk": dxvk.get_active(),
+            "vkd3d": vkd3d.get_active(),
+            "virtual_desktop": virtual_desktop.get_text(),
+            "env": self._buffer_text(env_view),
+            "notes": notes.get_text(),
+        }
+        dialog.destroy()
+        try:
+            changes = build_prefix_changes(edits)
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self.ctx.store.update_prefix(prefix["id"], changes)
+        self.log(f"Saved configuration for prefix {prefix['name']}")
+
+    def on_prefix_verb_browser(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
             return
 
         def task() -> None:
-            proc = run_prefix_tool(runner, prefix, "winetricks", text.split(), self.ctx.settings, self.ctx.tools, timeout=900)
+            try:
+                verbs = list_verbs(self.ctx.tools.get("winetricks"))
+            except EWTError as exc:
+                self.GLib.idle_add(self.show_error, str(exc))
+                return
+            self.GLib.idle_add(self._show_verb_browser, prefix, verbs)
+
+        self.async_task(task)
+
+    def _show_verb_browser(self, prefix: dict[str, Any], verbs: list[Any]) -> None:
+        Gtk = self.Gtk
+        dialog = Gtk.Dialog(title="winetricks verb browser", transient_for=self.window, modal=True)
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            "Save set", Gtk.ResponseType.APPLY,
+            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+        )
+        search = Gtk.Entry()
+        search.set_placeholder_text("Search verbs")
+        store = Gtk.ListStore(str, str, str, str)
+        for verb in verbs:
+            store.append([
+                verb.id, verb.category, verb.description,
+                "yes" if verb.downloadable else "no",
+            ])
+        filtered = store.filter_new()
+
+        def visible(model: Any, iterator: Any, _data: Any) -> bool:
+            needle = search.get_text().strip().lower()
+            if not needle:
+                return True
+            row = model[iterator]
+            return needle in " ".join([row[0], row[1], row[2]]).lower()
+
+        filtered.set_visible_func(visible)
+        view = Gtk.TreeView(model=filtered)
+        for index, title in enumerate(("Verb", "Category", "Description", "Download")):
+            view.append_column(Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=index))
+        view.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(view)
+        scrolled.set_min_content_height(320)
+
+        saved_options = [("", "(none)")]
+        saved_options.extend(
+            (set_id, f"{item['name']}: {' '.join(item['verbs'])}")
+            for set_id, item in self.ctx.store.verb_sets().items()
+        )
+        saved = self.choice_combo(saved_options, "")
+        manual = Gtk.Entry()
+        manual.set_placeholder_text("Or type verbs, separated by spaces")
+
+        content = dialog.get_content_area()
+        content.add(search)
+        content.add(saved)
+        content.add(Gtk.Label(label="Saved sets load into the selection; selected verbs plus this field are applied.", xalign=0.0))
+        content.add(manual)
+        content.add(scrolled)
+
+        selection = view.get_selection()
+
+        def load_saved(_widget: Any) -> None:
+            set_id = saved.get_active_id()
+            record = self.ctx.store.get_verb_set(set_id) if set_id else None
+            search.set_text("")
+            selection.unselect_all()
+            if not record:
+                return
+            wanted = set(record.get("verbs", []))
+
+            def select(model: Any, _path: Any, iterator: Any) -> None:
+                if model[iterator][0] in wanted:
+                    selection.select_iter(iterator)
+
+            filtered.foreach(select)
+
+        saved.connect("changed", load_saved)
+        search.connect("changed", lambda _widget: filtered.refilter())
+
+        def selected_verbs() -> list[str]:
+            model, paths = selection.get_selected_rows()
+            chosen = [model[model.get_iter(path)][0] for path in paths]
+            return normalize_verbs([*chosen, manual.get_text()])
+
+        dialog.set_default_size(820, 620)
+        dialog.show_all()
+        result = dialog.run()
+        try:
+            chosen = selected_verbs() if result != Gtk.ResponseType.CANCEL else []
+        except EWTError as exc:
+            dialog.destroy()
+            self.show_error(str(exc))
+            return
+        dialog.destroy()
+        if result == Gtk.ResponseType.CANCEL:
+            return
+        if result == Gtk.ResponseType.APPLY:
+            name = self._ask_text("Save verb set", "Set name")
+            if name:
+                saved_record = save_verb_set(self.ctx.store, name, chosen)
+                self.log(f"Saved verb set {saved_record['name']}")
+            return
+
+        runner = next((r for r in self.ctx.runners if r.id == prefix.get("runner_id")), None)
+        if not runner:
+            self.show_error("Prefix runner not available")
+            return
+        tool = self.ctx.tools.get("winetricks") or "winetricks"
+        preview = describe_apply(prefix, chosen, tool)
+        if not self.confirm_changes(
+            f"Apply {len(chosen)} verb(s) to prefix {prefix['name']} at {prefix['path']}?\n\n{preview}"
+        ):
+            self.log("winetricks cancelled")
+            return
+
+        def task() -> None:
+            proc = apply_verbs(
+                runner, prefix, chosen, self.ctx.settings, self.ctx.tools, timeout=900,
+            )
             self.log(f"winetricks exited with {proc.returncode}")
             self.log((proc.stdout or "") + (proc.stderr or ""))
 
         self.async_task(task)
+
+    def on_prefix_winetricks(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
+            return
+        Gtk = self.Gtk
+        dialog = Gtk.Dialog(title="winetricks verbs", transient_for=self.window, modal=True)
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+        )
+        entry = Gtk.Entry()
+        content = dialog.get_content_area()
+        content.add(Gtk.Label(label="Verbs (space separated)", xalign=1.0))
+        content.add(entry)
+        dialog.show_all()
+        result = dialog.run()
+        text = entry.get_text().strip()
+        dialog.destroy()
+        if result != Gtk.ResponseType.OK:
+            return
+        try:
+            verbs = normalize_verbs([text])
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        runner = next((r for r in self.ctx.runners if r.id == prefix.get("runner_id")), None)
+        if not runner:
+            return
+        preview = describe_apply(
+            prefix, verbs, self.ctx.tools.get("winetricks") or "winetricks",
+        )
+        if not self.confirm_changes(
+            f"Apply {len(verbs)} verb(s) to prefix {prefix['name']} at {prefix['path']}?\n\n{preview}"
+        ):
+            self.log("winetricks cancelled")
+            return
+
+        def task() -> None:
+            proc = apply_verbs(
+                runner, prefix, verbs, self.ctx.settings, self.ctx.tools, timeout=900,
+            )
+            self.log(f"winetricks exited with {proc.returncode}")
+            self.log((proc.stdout or "") + (proc.stderr or ""))
+
+        self.async_task(task)
+
+    # -- Config bridge --------------------------------------------------
+    def _build_config_tab(self) -> None:
+        Gtk = self.Gtk
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+        box.pack_start(Gtk.Label(label="Lutris game configuration", xalign=0.0), False, False, 0)
+
+        self.lutris_config_store, lutris_view = self.make_tree(
+            ["ID", "Name", "Runner", "Prefix", "Wine version", "Config file"],
+            [str, str, str, str, str, str],
+        )
+        lutris_scrolled = Gtk.ScrolledWindow()
+        lutris_scrolled.add(lutris_view)
+        lutris_scrolled.set_min_content_height(180)
+        self.lutris_config_view = lutris_view
+        lutris_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, callback in (
+            ("Refresh", self.on_refresh_config),
+            ("Details", self.on_lutris_config_info),
+            ("Edit", self.on_lutris_config_edit),
+        ):
+            lutris_toolbar.pack_start(self.button(label, callback), False, False, 0)
+        box.pack_start(lutris_toolbar, False, False, 0)
+        box.pack_start(lutris_scrolled, True, True, 0)
+
+        box.pack_start(
+            Gtk.Label(label="Launcher configuration (read-only)", xalign=0.0), False, False, 0,
+        )
+        self.launcher_config_store, launcher_view = self.make_tree(
+            ["Launcher", "Name", "Config file", "Summary"], [str, str, str, str],
+        )
+        launcher_scrolled = Gtk.ScrolledWindow()
+        launcher_scrolled.add(launcher_view)
+        launcher_scrolled.set_min_content_height(140)
+        self.launcher_config_view = launcher_view
+        launcher_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        launcher_toolbar.pack_start(self.button("Details", self.on_launcher_config_info), False, False, 0)
+        box.pack_start(launcher_toolbar, False, False, 0)
+        box.pack_start(launcher_scrolled, True, True, 0)
+        self.notebook.append_page(box, Gtk.Label(label="Config"))
+
+    def refresh_config(self) -> None:
+        self.refresh_lutris_configs()
+        self.refresh_launcher_configs()
+
+    def refresh_lutris_configs(self) -> None:
+        self.lutris_config_entries = lutris_configs()
+        self.lutris_config_store.clear()
+        for entry in self.lutris_config_entries:
+            info = describe_lutris_config(entry)
+            self.lutris_config_store.append([
+                entry.key, entry.name, entry.runner,
+                str(info["prefix"] or "-"), str(info["wine_version"] or "-"),
+                str(info["config_file"]),
+            ])
+
+    def refresh_launcher_configs(self) -> None:
+        self.launcher_config_entries = launcher_config_views()
+        self.launcher_config_store.clear()
+        for view in self.launcher_config_entries:
+            self.launcher_config_store.append([
+                view.launcher, view.name, view.config_file,
+                ", ".join(f"{key}={value}" for key, value in view.data.items()),
+            ])
+
+    def _selected_lutris_config(self) -> Any | None:
+        row = self.selected(self.lutris_config_view)
+        if not row:
+            return None
+        return next(
+            (item for item in self.lutris_config_entries if item.key == row[0]), None,
+        )
+
+    def _selected_launcher_config(self) -> Any | None:
+        row = self.selected(self.launcher_config_view)
+        if not row:
+            return None
+        return next(
+            (
+                item for item in self.launcher_config_entries
+                if item.launcher == row[0] and item.name == row[1]
+            ),
+            None,
+        )
+
+    def on_refresh_config(self, _widget: Any = None) -> None:
+        def task() -> None:
+            self.GLib.idle_add(self.refresh_config)
+            self.log("Configuration views refreshed")
+
+        self.async_task(task)
+
+    def on_lutris_config_info(self, _widget: Any = None) -> None:
+        entry = self._selected_lutris_config()
+        if not entry:
+            return
+        info = describe_lutris_config(entry)
+        self.show_info("\n".join(f"{key}: {value}" for key, value in info.items()))
+
+    def on_lutris_config_edit(self, _widget: Any = None) -> None:
+        entry = self._selected_lutris_config()
+        if not entry:
+            return
+        Gtk = self.Gtk
+        info = describe_lutris_config(entry)
+        dialog = Gtk.Dialog(
+            title=f"Configure {entry.name}", transient_for=self.window, modal=True,
+        )
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+        )
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
+        dialog.get_content_area().add(grid)
+        fields = {
+            "exe": Gtk.Entry(text=str(info["exe"] or "")),
+            "args": Gtk.Entry(text=str(info["args"] or "")),
+            "prefix": Gtk.Entry(text=str(info["prefix"] or "")),
+            "working_dir": Gtk.Entry(text=str(info["working_dir"] or "")),
+            "wine_version": Gtk.Entry(text=str(info["wine_version"] or "")),
+        }
+        toggles = {}
+        for key, label in (
+            ("dxvk", "DXVK"), ("vkd3d", "VKD3D"),
+            ("fsync", "FSync"), ("esync", "ESync"),
+        ):
+            button = Gtk.CheckButton(label=label)
+            try:
+                button.set_active(parse_bool(info.get(key, False)))
+            except EWTError:
+                button.set_active(False)
+            toggles[key] = button
+        env_view = Gtk.TextView()
+        env_view.get_buffer().set_text("\n".join(
+            f"{key}={value}" for key, value in (info.get("env") or {}).items()
+        ))
+        env_scrolled = Gtk.ScrolledWindow()
+        env_scrolled.add(env_view)
+        env_scrolled.set_min_content_height(100)
+
+        rows = [
+            ("Executable", fields["exe"]), ("Arguments", fields["args"]),
+            ("Prefix", fields["prefix"]), ("Working directory", fields["working_dir"]),
+            ("Wine/Proton version", fields["wine_version"]),
+            ("", toggles["dxvk"]), ("", toggles["vkd3d"]),
+            ("", toggles["fsync"]), ("", toggles["esync"]),
+            ("Environment", env_scrolled),
+        ]
+        for index, (label, widget) in enumerate(rows):
+            grid.attach(Gtk.Label(label=label, xalign=1.0), 0, index, 1, 1)
+            grid.attach(widget, 1, index, 1, 1)
+        dialog.show_all()
+        result = dialog.run()
+        if result != Gtk.ResponseType.OK:
+            dialog.destroy()
+            return
+        values: dict[str, Any] = {
+            key: widget.get_text() for key, widget in fields.items()
+        }
+        values.update({key: button.get_active() for key, button in toggles.items()})
+        values["env"] = self._buffer_text(env_view)
+        dialog.destroy()
+        try:
+            change = propose_lutris_change(entry, values)
+            preview = preview_changes([change])
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        if not preview:
+            self.log("No Lutris config changes")
+            return
+        if not self.confirm_changes(preview):
+            self.log("Lutris config write cancelled")
+            return
+        report = apply_lutris_config(entry, values, confirm=lambda _: True, log=self.log)
+        if report.updated:
+            self.log(f"Updated {entry.name}; backup: {report.backups[0].name}")
+            self.refresh_lutris_configs()
+
+    def on_launcher_config_info(self, _widget: Any = None) -> None:
+        view = self._selected_launcher_config()
+        if view:
+            self.show_info(describe_view(view))
 
     # -- Fixes ---------------------------------------------------------
     def _build_fixes_tab(self) -> None:
@@ -1114,6 +1594,10 @@ class App:
         box.pack_start(Gtk.Label(label="Steam launch options", xalign=0.0), False, False, 0)
         steam_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         steam_box.pack_start(
+            self.button("Edit Steam options", self.on_edit_steam_options),
+            False, False, 0,
+        )
+        steam_box.pack_start(
             self.button("Sync Steam launch options", self.on_sync_steam_launch_options),
             False, False, 0,
         )
@@ -1155,6 +1639,71 @@ class App:
         self.ctx.settings.save()
         self.log("Settings saved")
 
+    def on_edit_steam_options(self, _widget: Any = None) -> None:
+        if steam_is_running():
+            self.show_error("Fully exit Steam before changing Launch Options")
+            return
+        games = [
+            game for game in self.ctx.store.games().values()
+            if str(game.get("steam_appid") or "") not in {"", "0"}
+        ]
+        if not games:
+            self.show_info("No library game has a Steam app ID.")
+            return
+        Gtk = self.Gtk
+        current = steam_launch_options()
+        dialog = Gtk.Dialog(title="Steam launch options", transient_for=self.window, modal=True)
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+        )
+        combo = self.choice_combo([
+            (game["id"], f"{game['name']} ({game['steam_appid']})") for game in games
+        ])
+        entry = Gtk.Entry()
+        content = dialog.get_content_area()
+        content.add(Gtk.Label(label="Game", xalign=0.0))
+        content.add(combo)
+        content.add(Gtk.Label(label="Launch Options", xalign=0.0))
+        content.add(entry)
+
+        def load(_widget: Any = None) -> None:
+            game = next(
+                (item for item in games if item["id"] == combo.get_active_id()), None,
+            )
+            if not game:
+                return
+            appid = str(game["steam_appid"])
+            entry.set_text(
+                current.get(appid)
+                or expected_steam_launch_options(game, self.ctx.settings, "")
+            )
+
+        combo.connect("changed", load)
+        load()
+        dialog.show_all()
+        result = dialog.run()
+        chosen = next(
+            (item for item in games if item["id"] == combo.get_active_id()), None,
+        )
+        options = entry.get_text().strip()
+        dialog.destroy()
+        if result != Gtk.ResponseType.OK or not chosen:
+            return
+        appid = str(chosen["steam_appid"])
+        preview = preview_changes(propose_steam_changes(appid, options))
+        if not preview:
+            self.show_info("Launch Options are already set to that value.")
+            return
+        if not self.confirm_changes(preview):
+            self.log("Steam Launch Options write cancelled")
+            return
+        report = apply_steam_options(
+            appid, options, confirm=lambda _: True, log=self.log,
+        )
+        if report.updated:
+            self.log(f"Updated Steam Launch Options; backup: {report.backups[0].name}")
+
     def on_sync_steam_launch_options(self, _widget: Any = None) -> None:
         if steam_is_running():
             self.show_error("Fully exit Steam before syncing Launch Options")
@@ -1162,28 +1711,36 @@ class App:
 
         def task() -> None:
             current = steam_launch_options()
-            updated: list[str] = []
-            missing: list[str] = []
+            mapping: dict[str, str] = {}
             for game in self.ctx.store.games().values():
                 appid = str(game.get("steam_appid") or "")
                 if not appid or appid == "0":
                     continue
                 existing = current.get(appid, "")
                 expected = expected_steam_launch_options(game, self.ctx.settings, existing)
-                if expected == existing:
-                    continue
-                files = set_steam_launch_options(appid, expected)
-                if files:
-                    current[appid] = expected
-                    updated.append(game["name"])
-                else:
-                    missing.append(game["name"])
-            if updated:
-                self.log("Synced Steam Launch Options for " + ", ".join(updated))
-            if missing:
-                self.log("No Steam config found for " + ", ".join(missing))
-            if not updated and not missing:
+                if expected != existing:
+                    mapping[appid] = expected
+            if not mapping:
                 self.log("All Steam Launch Options already match EloWineTool settings")
+                return
+            changes = propose_steam_mapping_changes(mapping)
+            preview = preview_changes(changes)
+            if not preview:
+                self.log("No Steam config matched the games needing changes")
+                return
+            self.GLib.idle_add(self._finish_steam_sync, changes, preview)
+
+        self.async_task(task)
+
+    def _finish_steam_sync(self, changes: list[Any], preview: str) -> None:
+        if not self.confirm_changes(preview):
+            self.log("Steam Launch Options sync cancelled")
+            return
+
+        def task() -> None:
+            report = apply_changes(changes, confirm=lambda _: True, log=self.log)
+            if report.updated:
+                self.log(f"Synced Steam Launch Options in {len(report.updated)} config file(s)")
 
         self.async_task(task)
 

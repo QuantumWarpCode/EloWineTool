@@ -13,6 +13,7 @@ from typing import Any
 from .game_fields import wrapper_override
 from .models import EMULATOR_TYPES, PREFIX_TYPES, PROTON_TYPES, STEAM_TOOL_TYPES, WINE_TYPES, Runner
 from .paths import Paths
+from .prefix_fields import prefix_config_env
 from .settings import Settings
 from .utils import (
     EWTError,
@@ -116,6 +117,8 @@ def runner_env(
         env["MANGOHUD"] = "1"
     for key, value in (prefs.get("env", {}) or {}).items():
         env[str(key)] = str(value)
+    if prefix and runner.type in PREFIX_TYPES:
+        env.update(prefix_config_env(prefix))
     for key, value in ((game or {}).get("env", {}) or {}).items():
         env[str(key)] = str(value)
     return env

@@ -10,13 +10,15 @@ import unittest
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from elowinetool import __version__  # noqa: E402
 from elowinetool.catalog import MISSING_BINARY, filter_runners, load_catalog, merge_catalog  # noqa: E402
-from elowinetool.cli import cmd_games  # noqa: E402
+from elowinetool.cli import build_parser, cmd_games, cmd_lutris, cmd_prefixes  # noqa: E402
+from elowinetool.config_bridge import FileChange, apply_changes, preview_changes  # noqa: E402
 from elowinetool.covers import (  # noqa: E402
     _apk_splash_cover,
     _minecraft_cover_url,
@@ -60,11 +62,28 @@ from elowinetool.launcher import (  # noqa: E402
     expected_steam_launch_options,
     runner_env,
 )
+from elowinetool.launcher_config import describe_view, views as launcher_config_views  # noqa: E402
 from elowinetool.launchers import _lutris_records, clear_launcher_caches, detect_launchers, import_launchers  # noqa: E402
+from elowinetool.lutris_config import (  # noqa: E402
+    apply_config as apply_lutris_config,
+    describe as describe_lutris_config,
+    find_config as find_lutris_config,
+    list_configs as list_lutris_configs,
+    parse_edits as parse_lutris_edits,
+    propose_change as propose_lutris_change,
+)
 from elowinetool.minecraft import detect_minecraft, import_minecraft  # noqa: E402
 from elowinetool.models import EMULATOR_TYPES, PREFIX_TYPES, STEAM_TOOL_TYPES, WINE_TYPES, FixRecipe, Runner  # noqa: E402
 from elowinetool.paths import Paths, _migrate_legacy  # noqa: E402
+from elowinetool.prefix_fields import (  # noqa: E402
+    build_prefix_changes,
+    parse_prefix_edits,
+    prefix_config,
+    prefix_config_env,
+    prefix_config_values,
+)
 from elowinetool.prefixes import create_prefix, prefix_paths  # noqa: E402
+from elowinetool.steam_config import apply_options, propose_changes, propose_mapping_changes  # noqa: E402
 from elowinetool.settings import Settings  # noqa: E402
 from elowinetool.store import Store  # noqa: E402
 from elowinetool.updater import (  # noqa: E402
@@ -82,6 +101,12 @@ from elowinetool.utils import (  # noqa: E402
     set_steam_launch_options,
     slugify,
     steam_launch_options,
+)
+from elowinetool.winetricks import (  # noqa: E402
+    describe_apply as describe_verb_apply,
+    normalize_verbs,
+    parse_verb_list,
+    save_verb_set,
 )
 
 
@@ -2060,6 +2085,357 @@ class TestRobustness(unittest.TestCase):
             text = entry.read_text(encoding="utf-8")
             self.assertIn("Exec=ewt games launch demo", text)
             self.assertIn("Name=Demo", text)
+
+
+class TestConfigBridge(unittest.TestCase):
+    def test_preview_backup_and_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.txt"
+            original = "one\ntwo\n"
+            path.write_text(original, encoding="utf-8")
+            path.chmod(0o600)
+            change = FileChange(path, original, "one\nthree\n", label="Example")
+            preview = preview_changes([change])
+            self.assertIn("--- a/config.txt", preview)
+            self.assertIn("+three", preview)
+
+            seen: list[str] = []
+
+            def confirm(text: str) -> bool:
+                seen.append(text)
+                return True
+
+            report = apply_changes([change], confirm=confirm, log=lambda _: None)
+            self.assertEqual(path.read_text(encoding="utf-8"), "one\nthree\n")
+            self.assertEqual(seen, [preview])
+            self.assertEqual(len(report.backups), 1)
+            self.assertEqual(report.backups[0].read_text(encoding="utf-8"), original)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_cancel_keeps_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.txt"
+            path.write_text("original\n", encoding="utf-8")
+            change = FileChange(path, "original\n", "changed\n")
+            report = apply_changes([change], confirm=lambda _: False, log=lambda _: None)
+            self.assertTrue(report.cancelled)
+            self.assertEqual(path.read_text(encoding="utf-8"), "original\n")
+            self.assertEqual(list(Path(tmp).glob("*.bak")), [])
+
+    def test_conflicting_changes_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.txt"
+            changes = [
+                FileChange(path, "old\n", "first\n"),
+                FileChange(path, "different\n", "second\n"),
+            ]
+            with self.assertRaisesRegex(EWTError, "Conflicting changes"):
+                preview_changes(changes)
+
+
+class TestWinetricksBrowser(unittest.TestCase):
+    def test_parse_verb_list_and_normalize(self):
+        text = (
+            "===== apps =====\n"
+            "7zip                     7-Zip 24.09 (Igor Pavlov, 2024) [downloadable]\n"
+            "===== dlls =====\n"
+            "d3dx9                     DirectX 9 runtime\n"
+        )
+        verbs = parse_verb_list(text)
+        self.assertEqual(
+            [(verb.id, verb.category, verb.downloadable) for verb in verbs],
+            [("7zip", "apps", True), ("d3dx9", "dlls", False)],
+        )
+        self.assertEqual(verbs[0].description, "7-Zip 24.09 (Igor Pavlov, 2024)")
+        self.assertEqual(
+            normalize_verbs(["d3dx9, dxvk", "d3dx9"]), ["d3dx9", "dxvk"],
+        )
+        with self.assertRaisesRegex(EWTError, "at least one"):
+            normalize_verbs(["", "  "])
+
+    def test_saved_set_and_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = Paths(Path(tmp) / "config", Path(tmp) / "data")
+            store = Store(paths)
+            record = save_verb_set(store, "DX", ["d3dx9", "dxvk", "d3dx9"])
+            self.assertEqual(record["verbs"], ["d3dx9", "dxvk"])
+            self.assertEqual(Store(paths).get_verb_set(record["id"])["name"], "DX")
+
+            prefix = {
+                "id": "p", "name": "p", "path": str(Path(tmp) / "prefix"),
+                "arch": "win64",
+            }
+            preview = describe_verb_apply(prefix, ["d3dx9"], "/usr/bin/winetricks")
+            self.assertIn("WINEPREFIX=", preview)
+            self.assertIn("/usr/bin/winetricks d3dx9", preview)
+
+
+class TestPrefixSettings(unittest.TestCase):
+    def test_prefix_config_round_trip_and_environment(self):
+        values = {
+            "windows_version": "win10",
+            "dll_overrides": "d3d9=n,b",
+            "renderer": "gl",
+            "audio": "pulse",
+            "fsync": "fsync",
+            "dxvk": True,
+            "vkd3d": False,
+            "virtual_desktop": "1280x720",
+            "env": "FOO=bar\nBAZ=qux",
+            "notes": "test",
+        }
+        stored = build_prefix_changes(values)
+        prefix = {"id": "p", "name": "p", "path": "/tmp/p", **stored}
+        self.assertEqual(prefix_config(prefix)["windows_version"], "win10")
+        self.assertEqual(prefix_config_values(prefix)["env"], "FOO=bar\nBAZ=qux")
+        env = prefix_config_env(prefix)
+        self.assertEqual(env["WINEDLLOVERRIDES"], "d3d9=n,b")
+        self.assertEqual(env["WINEFSYNC"], "1")
+        self.assertEqual(env["WINEESYNC"], "0")
+        self.assertEqual(env["FOO"], "bar")
+        self.assertEqual(
+            parse_prefix_edits(["windows_version=win7", "dxvk=true", "env=A=1"]),
+            {"windows_version": "win7", "dxvk": True, "env": {"A": "1"}},
+        )
+
+    def test_prefix_environment_reaches_wine_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            settings = Settings(paths)
+            runner = Runner(id="wine-test", name="Wine", type="wine", binary=Path("/usr/bin/wine"))
+            (root / "game.exe").write_bytes(b"exe")
+            game = {"name": "Game", "exe": str(root / "game.exe"), "args": "", "env": {}}
+            prefix = {
+                "id": "p", "name": "p", "path": str(root / "prefix"), "arch": "win64",
+                "config": {"env": {"EWT_TEST": "1"}},
+            }
+            _, env, _ = build_game_command(game, runner, prefix, settings, {})
+            self.assertEqual(env["EWT_TEST"], "1")
+
+
+class TestLutrisConfigBridge(unittest.TestCase):
+    def _write_config(self, home: Path) -> Path:
+        config_dir = home / ".local/share/lutris/games"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        path = config_dir / "test.yml"
+        path.write_text(
+            "runner: wine\n"
+            "game:\n"
+            "  name: Test Game\n"
+            "  exe: /tmp/game.exe\n"
+            "  args: ''\n"
+            "wine:\n"
+            "  version: wine-test\n"
+            "  dxvk: true\n"
+            "  env:\n"
+            "    FOO: bar\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def test_inspect_preview_cancel_and_back_up_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            path = self._write_config(home)
+            original = path.read_text(encoding="utf-8")
+            with patch.dict(os.environ, {"HOME": str(home)}):
+                clear_launcher_caches()
+                entries = list_lutris_configs()
+                self.assertEqual(len(entries), 1)
+                entry = find_lutris_config("test game")
+                info = describe_lutris_config(entry)
+                self.assertEqual(info["wine_version"], "wine-test")
+                self.assertIs(info["dxvk"], True)
+                self.assertEqual(info["env"], {"FOO": "bar"})
+
+                preview = preview_changes([
+                    propose_lutris_change(entry, {"dxvk": False}),
+                ])
+                self.assertIn("-  dxvk: true", preview)
+                self.assertIn("+  dxvk: false", preview)
+
+                cancelled = apply_lutris_config(
+                    entry, {"dxvk": False}, confirm=lambda _: False,
+                    log=lambda _: None,
+                )
+                self.assertTrue(cancelled.cancelled)
+                self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+                path.chmod(0o640)
+                report = apply_lutris_config(
+                    entry, {"dxvk": False}, confirm=lambda _: True,
+                    log=lambda _: None,
+                )
+                self.assertEqual(report.updated, [path])
+                self.assertEqual(len(report.backups), 1)
+                self.assertIn("dxvk: false", path.read_text(encoding="utf-8"))
+                self.assertIn("runner: wine", path.read_text(encoding="utf-8"))
+                self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+
+    def test_parse_edits(self):
+        self.assertEqual(
+            parse_lutris_edits([
+                "dxvk=false", "wine_version=GE-Proton", "env=FOO=baz\nBAR=2",
+                "exe=/tmp/game.exe",
+            ]),
+            {
+                "dxvk": False, "wine_version": "GE-Proton",
+                "env": {"FOO": "baz", "BAR": "2"}, "exe": "/tmp/game.exe",
+            },
+        )
+        with self.assertRaisesRegex(EWTError, "Unknown Lutris config field"):
+            parse_lutris_edits(["nonsense=1"])
+
+    def test_cli_dry_run_does_not_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            path = self._write_config(home)
+            before = path.read_text(encoding="utf-8")
+            emitted: list[dict[str, Any]] = []
+            ctx = SimpleNamespace(emit=lambda data, _text: emitted.append(data))
+            args = SimpleNamespace(
+                action="edit", id="test game", values=["dxvk=false"], dry_run=True,
+            )
+            with patch.dict(os.environ, {"HOME": str(home)}):
+                clear_launcher_caches()
+                cmd_lutris(args, ctx)
+            self.assertEqual(path.read_text(encoding="utf-8"), before)
+            self.assertIn("-  dxvk: true", emitted[0]["preview"])
+
+
+class TestLauncherConfigViews(unittest.TestCase):
+    def test_read_only_views_summarize_bottles_heroic_and_lutris(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            bottle = home / ".local/share/bottles/bottles/test/bottle.yml"
+            bottle.parent.mkdir(parents=True)
+            bottle.write_text(
+                "Name: Test Bottle\nRunner: sys-wine-9.0\nArch: win64\n",
+                encoding="utf-8",
+            )
+            heroic = home / ".config/heroic/config.json"
+            heroic.parent.mkdir(parents=True)
+            heroic.write_text(
+                '{"defaultSettings": {"defaultInstallPath": "/games", "winePrefix": "/pfx"}}',
+                encoding="utf-8",
+            )
+            config_dir = home / ".local/share/lutris/games"
+            config_dir.mkdir(parents=True)
+            (config_dir / "test.yml").write_text(
+                "runner: wine\ngame:\n  name: Lutris Game\n  exe: /tmp/game.exe\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"HOME": str(home)}):
+                clear_launcher_caches()
+                found = launcher_config_views()
+            names = {view.launcher for view in found}
+            self.assertTrue({"bottles", "heroic", "lutris"}.issubset(names))
+            bottle_view = next(view for view in found if view.launcher == "bottles")
+            self.assertIn("runner: sys-wine-9.0", describe_view(bottle_view))
+            heroic_view = next(view for view in found if view.launcher == "heroic")
+            self.assertEqual(heroic_view.data["install_path"], "/games")
+
+
+class TestSteamConfigBridge(unittest.TestCase):
+    def _write_config(self, root: Path) -> Path:
+        config = root / "userdata/123/config/localconfig.vdf"
+        config.parent.mkdir(parents=True)
+        config.write_text(
+            '"UserLocalConfigStore"\n'
+            '{\n'
+            '\t"Software"\n'
+            '\t{\n'
+            '\t\t"Valve"\n'
+            '\t\t{\n'
+            '\t\t\t"Steam"\n'
+            '\t\t\t{\n'
+            '\t\t\t\t"apps"\n'
+            '\t\t\t\t{\n'
+            '\t\t\t\t\t"221640"\n'
+            '\t\t\t\t\t{\n'
+            '\t\t\t\t\t\t"LastPlayed" "1"\n'
+            '\t\t\t\t\t}\n'
+            '\t\t\t\t\t"221641"\n'
+            '\t\t\t\t\t{\n'
+            '\t\t\t\t\t\t"LastPlayed" "2"\n'
+            '\t\t\t\t\t}\n'
+            '\t\t\t\t}\n'
+            '\t\t\t}\n'
+            '\t\t}\n'
+            '\t}\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        return config
+
+    def test_backed_up_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "steam"
+            config = self._write_config(root)
+            changes = propose_changes("221640", "-windowed", [root])
+            self.assertEqual(len(changes), 1)
+            report = apply_options(
+                "221640", "-windowed", confirm=lambda _: True, roots=[root],
+                log=lambda _: None,
+            )
+            self.assertEqual(report.updated, [config])
+            self.assertEqual(len(report.backups), 1)
+            self.assertEqual(steam_launch_options([root])["221640"], "-windowed")
+
+    def test_mapping_updates_multiple_apps_with_one_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "steam"
+            config = self._write_config(root)
+            changes = propose_mapping_changes(
+                {"221640": "-a", "221641": "-b"}, [root],
+            )
+            self.assertEqual(len(changes), 1)
+            report = apply_changes(changes, confirm=lambda _: True, log=lambda _: None)
+            self.assertEqual(report.updated, [config])
+            self.assertEqual(len(report.backups), 1)
+            options = steam_launch_options([root])
+            self.assertEqual(options["221640"], "-a")
+            self.assertEqual(options["221641"], "-b")
+
+
+class TestNewCliCommands(unittest.TestCase):
+    def test_parser_accepts_config_commands(self):
+        parser = build_parser()
+        args = parser.parse_args(["--json", "prefixes", "config", "p", "dxvk=true"])
+        self.assertEqual(args.action, "config")
+        self.assertEqual(args.values, ["dxvk=true"])
+        args = parser.parse_args(["verbs", "apply", "p", "d3dx9", "--dry-run"])
+        self.assertEqual(args.verbs, ["d3dx9"])
+        self.assertTrue(args.dry_run)
+        args = parser.parse_args(["lutris", "edit", "game", "dxvk=false", "--yes"])
+        self.assertTrue(args.yes)
+        args = parser.parse_args(["launchers", "config", "--launcher", "lutris"])
+        self.assertEqual(args.launchers, ["lutris"])
+
+    def test_cli_prefix_config_edit_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Store(Paths(root / "config", root / "data"))
+            prefix_id = store.add_prefix({
+                "name": "Test", "path": str(root / "prefix"), "arch": "win64",
+            })
+            emitted: list[Any] = []
+            ctx = SimpleNamespace(store=store, emit=lambda data, _text: emitted.append(data))
+            cmd_prefixes(
+                SimpleNamespace(
+                    action="config", id=prefix_id,
+                    values=["windows_version=win10", "dxvk=true"],
+                ),
+                ctx,
+            )
+            config = store.get_prefix(prefix_id)["config"]
+            self.assertEqual(config["windows_version"], "win10")
+            self.assertIs(config["dxvk"], True)
+            cmd_prefixes(
+                SimpleNamespace(action="config", id=prefix_id, values=[]), ctx,
+            )
+            self.assertEqual(emitted[-1]["windows_version"], "win10")
 
 
 class TestReleasePackaging(unittest.TestCase):

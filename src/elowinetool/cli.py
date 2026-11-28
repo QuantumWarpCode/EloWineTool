@@ -23,6 +23,7 @@ from .fixes import (
     save_recipe,
     scan_fixes_dir,
 )
+from .config_bridge import preview_changes
 from .game_fields import parse_game_edits
 from .games import (
     ensure_game_prefix,
@@ -34,19 +35,30 @@ from .games import (
     scan_for_games,
 )
 from .launcher import build_game_command, launch, run_prefix_tool
+from .launcher_config import describe_view, views as launcher_config_views
 from .launchers import LAUNCHERS, detect_launchers, import_launchers
+from .lutris_config import (
+    apply_config as apply_lutris_config,
+    describe as describe_lutris_config,
+    find_config as find_lutris_config,
+    list_configs as lutris_configs,
+    parse_edits as parse_lutris_edits,
+    propose_change as propose_lutris_change,
+)
 from .minecraft import detect_minecraft, import_minecraft
 from .models import PREFIX_TYPES, RUNNER_TYPES, STEAM_TOOL_TYPES, Runner
 from .paths import Paths
+from .prefix_fields import parse_prefix_edits, prefix_config, prefix_config_values
 from .prefixes import create_prefix, delete_prefix
 from .settings import Settings
+from .steam_config import apply_options as apply_steam_options, propose_changes as propose_steam_changes
 from .store import Store
+from .winetricks import apply_verbs, describe_apply, list_verbs, normalize_verbs, save_verb_set
 from .utils import (
     EWTError,
     expand,
     format_table,
     now_iso,
-    set_steam_launch_options,
     steam_is_running,
     steam_launch_options,
 )
@@ -115,6 +127,18 @@ def _prefix_by_id(ctx: Context, prefix_id: str) -> dict[str, Any]:
     if not prefix:
         raise EWTError(f"Unknown prefix {prefix_id!r}")
     return prefix
+
+
+def confirm_changes(args: argparse.Namespace, preview: str) -> bool:
+    """Show a config diff and require a clear yes before writing it."""
+    if not preview:
+        raise EWTError("No configuration changes to preview")
+    print(preview, file=sys.stderr)
+    if getattr(args, "yes", False):
+        return True
+    if not sys.stdin.isatty():
+        raise EWTError("Confirmation required; re-run with --yes after reviewing the preview")
+    return input("Apply these changes? [y/N] ").strip().lower() in {"y", "yes"}
 
 
 # -- runners -------------------------------------------------------------
@@ -217,6 +241,16 @@ def cmd_prefixes(args: argparse.Namespace, ctx: Context) -> None:
             remove_files=not args.keep_files, force=args.force,
         )
         ctx.emit({"deleted": prefix["id"]}, f"Deleted prefix {prefix['name']}")
+    elif action == "config":
+        prefix = _prefix_by_id(ctx, args.id)
+        if not args.values:
+            values = prefix_config_values(prefix)
+            ctx.emit(values, lambda: "\n".join(f"{key}: {value}" for key, value in values.items()))
+            return
+        config = prefix_config(prefix)
+        config.update(parse_prefix_edits(args.values))
+        record = ctx.store.update_prefix(prefix["id"], {"config": config})
+        ctx.emit(record["config"], f"Updated config for prefix {prefix['name']}")
     elif action == "info":
         prefix = _prefix_by_id(ctx, args.id)
         games = [g["name"] for g in ctx.store.games().values() if g.get("prefix_id") == prefix["id"]]
@@ -226,18 +260,24 @@ def cmd_prefixes(args: argparse.Namespace, ctx: Context) -> None:
         ctx.emit(data, lambda: _prefix_info_text(prefix, games))
     elif action in {"winecfg", "regedit", "repair", "winetricks"}:
         prefix = _prefix_by_id(ctx, args.id)
-        runner = ctx.runner(args.runner, prefix=prefix)
-        if action == "winecfg":
-            tool, extra = "winecfg", []
-        elif action == "regedit":
-            tool, extra = "regedit", []
-        elif action == "repair":
-            tool, extra = "wineboot", ["-u"]
+        if action == "winetricks":
+            verbs = normalize_verbs(args.verbs or [])
+            if args.dry_run:
+                tool = args.tool or ctx.tools.get("winetricks") or "winetricks"
+                preview = describe_apply(prefix, verbs, tool)
+                ctx.emit({"command": preview, "prefix": prefix["path"]}, preview)
+                return
+            runner = ctx.runner(args.runner, prefix=prefix)
+            proc = apply_verbs(runner, prefix, verbs, ctx.settings, ctx.tools)
         else:
-            tool, extra = "winetricks", list(args.verbs or [])
-            if not extra:
-                raise EWTError("Provide at least one winetricks verb")
-        proc = run_prefix_tool(runner, prefix, tool, extra, ctx.settings, ctx.tools)
+            runner = ctx.runner(args.runner, prefix=prefix)
+            if action == "winecfg":
+                tool, extra = "winecfg", []
+            elif action == "regedit":
+                tool, extra = "regedit", []
+            else:
+                tool, extra = "wineboot", ["-u"]
+            proc = run_prefix_tool(runner, prefix, tool, extra, ctx.settings, ctx.tools)
         output = (proc.stdout or "") + (proc.stderr or "")
         ctx.emit({"returncode": proc.returncode, "output": output}, output.strip() or f"{action} completed (status {proc.returncode})")
 
@@ -444,12 +484,22 @@ def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
             return
         if steam_is_running():
             raise EWTError("Steam is running; fully exit Steam before changing Launch Options")
-        files = set_steam_launch_options(appid, args.options)
-        if not files:
-            raise EWTError(f"No Steam config contains app ID {appid}")
+        changes = propose_steam_changes(appid, args.options)
+        preview = preview_changes(changes)
+        if not preview:
+            raise EWTError(f"No Steam config contains app ID {appid}, or options are unchanged")
+        if args.dry_run:
+            ctx.emit({"appid": appid, "preview": preview}, preview)
+            return
+        confirm_changes(args, preview)
+        report = apply_steam_options(appid, args.options, confirm=lambda _: True)
         ctx.emit(
-            {"appid": appid, "launch_options": args.options, "files": [str(p) for p in files]},
-            f"Set Steam Launch Options for {game['name']}",
+            {
+                "appid": appid, "launch_options": args.options,
+                "files": [str(p) for p in report.updated],
+                "backups": [str(p) for p in report.backups],
+            },
+            f"Set Steam Launch Options for {game['name']} with a backup of each config",
         )
     elif action == "info":
         game = _game_by_id(ctx, args.id)
@@ -477,6 +527,19 @@ def cmd_minecraft(args: argparse.Namespace, ctx: Context) -> None:
 
 
 def cmd_launchers(args: argparse.Namespace, ctx: Context) -> None:
+    if args.action == "config":
+        found = launcher_config_views(args.launchers)
+        if args.id:
+            needle = args.id.lower()
+            found = [
+                view for view in found
+                if needle == view.name.lower() or needle in view.config_file.lower()
+            ]
+        ctx.emit(
+            [view.to_dict() for view in found],
+            lambda: "\n\n".join(describe_view(view) for view in found) or "No launcher configs found",
+        )
+        return
     entries = detect_launchers(ctx.tools)
     ctx.emit(
         [entry.to_dict() for entry in entries],
@@ -488,6 +551,114 @@ def cmd_launchers(args: argparse.Namespace, ctx: Context) -> None:
                 for entry in entries
             ],
         ),
+    )
+
+
+def cmd_verbs(args: argparse.Namespace, ctx: Context) -> None:
+    action = args.action
+    if action == "list":
+        verbs = list_verbs(args.tool)
+        if args.search:
+            needle = args.search.lower()
+            verbs = [
+                verb for verb in verbs
+                if needle in verb.id.lower() or needle in verb.description.lower()
+            ]
+        if args.category:
+            category = args.category.lower()
+            verbs = [verb for verb in verbs if verb.category == category]
+        if args.downloadable_only:
+            verbs = [verb for verb in verbs if verb.downloadable]
+        ctx.emit(
+            [verb.to_dict() for verb in verbs],
+            lambda: format_table(
+                ["ID", "CATEGORY", "DESCRIPTION", "DOWNLOADABLE"],
+                [
+                    (verb.id, verb.category, verb.description,
+                     "yes" if verb.downloadable else "no")
+                    for verb in verbs
+                ],
+            ),
+        )
+    elif action == "sets":
+        sets = list(ctx.store.verb_sets().values())
+        ctx.emit(
+            sets,
+            lambda: format_table(
+                ["ID", "NAME", "VERBS"],
+                [(item["id"], item["name"], " ".join(item["verbs"])) for item in sets],
+            ),
+        )
+    elif action == "save":
+        record = save_verb_set(ctx.store, args.name, args.verbs, args.notes or "")
+        ctx.emit(record, f"Saved verb set {record['name']} ({record['id']})")
+    elif action == "apply":
+        prefix = _prefix_by_id(ctx, args.id)
+        if args.set_id:
+            saved = ctx.store.get_verb_set(args.set_id)
+            if not saved:
+                raise EWTError(f"Unknown verb set {args.set_id!r}")
+            verbs = normalize_verbs(saved.get("verbs", []))
+        else:
+            verbs = normalize_verbs(args.verbs or [])
+        if args.dry_run:
+            tool = args.tool or ctx.tools.get("winetricks") or "winetricks"
+            preview = describe_apply(prefix, verbs, tool)
+            ctx.emit(
+                {"prefix": prefix["path"], "verbs": verbs, "command": preview},
+                preview,
+            )
+            return
+        runner = ctx.runner(args.runner, prefix=prefix)
+        proc = apply_verbs(runner, prefix, verbs, ctx.settings, ctx.tools)
+        output = (proc.stdout or "") + (proc.stderr or "")
+        ctx.emit(
+            {"verbs": verbs, "returncode": proc.returncode, "output": output},
+            output.strip() or f"winetricks completed (status {proc.returncode})",
+        )
+    elif action == "remove-set":
+        ctx.store.remove_verb_set(args.id)
+        ctx.emit({"removed": args.id}, f"Removed verb set {args.id}")
+
+
+def cmd_lutris(args: argparse.Namespace, ctx: Context) -> None:
+    action = args.action
+    if action == "list":
+        found = [describe_lutris_config(entry) for entry in lutris_configs()]
+        ctx.emit(
+            found,
+            lambda: format_table(
+                ["ID", "NAME", "RUNNER", "PREFIX", "WINE VERSION", "CONFIG"],
+                [
+                    (item["id"], item["name"], item["runner"], item["prefix"] or "-",
+                     item["wine_version"] or "-", item["config_file"])
+                    for item in found
+                ],
+            ),
+        )
+        return
+    entry = find_lutris_config(args.id)
+    info = describe_lutris_config(entry)
+    if action == "info":
+        ctx.emit(info, lambda: "\n".join(f"{key}: {value}" for key, value in info.items()))
+        return
+    values = parse_lutris_edits(args.values)
+    preview = preview_changes([propose_lutris_change(entry, values)])
+    if not preview:
+        ctx.emit({"changed": False, "config_file": info["config_file"]}, "No Lutris config changes")
+        return
+    if args.dry_run:
+        ctx.emit({"config_file": info["config_file"], "preview": preview}, preview)
+        return
+    confirm_changes(args, preview)
+    report = apply_lutris_config(entry, values, confirm=lambda _: True)
+    ctx.emit(
+        {
+            "config_file": info["config_file"],
+            "backups": [str(path) for path in report.backups],
+            "updated": [str(path) for path in report.updated],
+        },
+        f"Updated Lutris config for {entry.name}; backup saved",
     )
 
 
@@ -637,9 +808,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_delete = prefixes_sub.add_parser("delete"); p_delete.add_argument("id"); p_delete.add_argument("--keep-files", action="store_true")
     p_delete.add_argument("--force", action="store_true", help="also delete files from externally owned prefixes")
     p_info = prefixes_sub.add_parser("info"); p_info.add_argument("id")
+    p_config = prefixes_sub.add_parser("config", help="read or edit prefix Wine/Proton settings")
+    p_config.add_argument("id"); p_config.add_argument("values", nargs="*", help="key=value pairs; omit to read")
     for action in ("winecfg", "regedit", "repair"):
         p = prefixes_sub.add_parser(action); p.add_argument("id"); p.add_argument("--runner")
-    p_wt = prefixes_sub.add_parser("winetricks"); p_wt.add_argument("id"); p_wt.add_argument("verbs", nargs="*"); p_wt.add_argument("--runner")
+    p_wt = prefixes_sub.add_parser("winetricks"); p_wt.add_argument("id"); p_wt.add_argument("verbs", nargs="*"); p_wt.add_argument("--runner"); p_wt.add_argument("--dry-run", action="store_true"); p_wt.add_argument("--tool")
 
     fixes = sub.add_parser("fixes", help="manage fix recipes")
     fixes_sub = fixes.add_subparsers(dest="action", required=True)
@@ -675,6 +848,8 @@ def build_parser() -> argparse.ArgumentParser:
     g_steamopts = games_sub.add_parser("steam-launch-options", help="read or set Steam Launch Options")
     g_steamopts.add_argument("id")
     g_steamopts.add_argument("options", nargs="?", help="set options; omit to show current")
+    g_steamopts.add_argument("--dry-run", action="store_true")
+    g_steamopts.add_argument("--yes", action="store_true", help="confirm the previewed write")
     g_info = games_sub.add_parser("info"); g_info.add_argument("id")
 
     config = sub.add_parser("config", help="settings")
@@ -687,6 +862,23 @@ def build_parser() -> argparse.ArgumentParser:
     launchers = sub.add_parser("launchers", help="list installed launcher apps")
     launchers_sub = launchers.add_subparsers(dest="action", required=True)
     launchers_sub.add_parser("list")
+    l_config = launchers_sub.add_parser("config", help="read launcher configuration views")
+    l_config.add_argument("--launcher", dest="launchers", action="append", choices=LAUNCHERS)
+    l_config.add_argument("--id", help="filter by view name or config path")
+
+    verbs = sub.add_parser("verbs", help="browse and apply winetricks verbs")
+    verbs_sub = verbs.add_subparsers(dest="action", required=True)
+    v_list = verbs_sub.add_parser("list"); v_list.add_argument("--search"); v_list.add_argument("--category"); v_list.add_argument("--downloadable-only", action="store_true"); v_list.add_argument("--tool")
+    verbs_sub.add_parser("sets")
+    v_save = verbs_sub.add_parser("save"); v_save.add_argument("name"); v_save.add_argument("verbs", nargs="+"); v_save.add_argument("--notes")
+    v_apply = verbs_sub.add_parser("apply"); v_apply.add_argument("id"); v_apply.add_argument("verbs", nargs="*"); v_apply.add_argument("--set", dest="set_id"); v_apply.add_argument("--runner"); v_apply.add_argument("--dry-run", action="store_true"); v_apply.add_argument("--tool")
+    v_remove = verbs_sub.add_parser("remove-set"); v_remove.add_argument("id")
+
+    lutris = sub.add_parser("lutris", help="inspect and configure Lutris games")
+    lutris_sub = lutris.add_subparsers(dest="action", required=True)
+    lutris_sub.add_parser("list")
+    l_info = lutris_sub.add_parser("info"); l_info.add_argument("id")
+    l_edit = lutris_sub.add_parser("edit"); l_edit.add_argument("id"); l_edit.add_argument("values", nargs="+", help="key=value pairs"); l_edit.add_argument("--dry-run", action="store_true"); l_edit.add_argument("--yes", action="store_true", help="confirm the previewed write")
 
     minecraft = sub.add_parser("minecraft", help="detect installed Minecraft editions")
     minecraft_sub = minecraft.add_subparsers(dest="action", required=True)
@@ -704,6 +896,8 @@ HANDLERS: dict[str, Callable[[argparse.Namespace, Context], None]] = {
     "fixes": cmd_fixes,
     "games": cmd_games,
     "launchers": cmd_launchers,
+    "verbs": cmd_verbs,
+    "lutris": cmd_lutris,
     "minecraft": cmd_minecraft,
     "config": cmd_config,
     "doctor": cmd_doctor,

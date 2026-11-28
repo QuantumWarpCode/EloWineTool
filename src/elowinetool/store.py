@@ -21,6 +21,7 @@ class Store:
             "games": data.get("games", {}) or {},
             "prefixes": data.get("prefixes", {}) or {},
             "applications": data.get("applications", []) or [],
+            "verb_sets": data.get("verb_sets", {}) or {},
             "created_at": data.get("created_at") or now_iso(),
             "updated_at": data.get("updated_at"),
         }
@@ -147,6 +148,34 @@ class Store:
         record = self.applications().pop(index)
         self._maybe_save()
         return record
+
+    # -- saved winetricks verb sets -------------------------------------
+    def verb_sets(self) -> dict[str, dict[str, Any]]:
+        return self.data["verb_sets"]
+
+    def get_verb_set(self, set_id: str) -> dict[str, Any] | None:
+        return self.verb_sets().get(set_id)
+
+    def add_verb_set(self, record: dict[str, Any]) -> str:
+        verb_sets = self.verb_sets()
+        base = str(record.get("id") or slugify(record["name"]))
+        set_id = self.unique_id(base, verb_sets)
+        record["id"] = set_id
+        record.setdefault("created_at", now_iso())
+        verb_sets[set_id] = record
+        self._maybe_save()
+        return set_id
+
+    def update_verb_set(self, set_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        record = self.verb_sets()[set_id]
+        record.update(changes)
+        record["id"] = set_id
+        self._maybe_save()
+        return record
+
+    def remove_verb_set(self, set_id: str) -> None:
+        self.verb_sets().pop(set_id, None)
+        self._maybe_save()
 
     @staticmethod
     def unique_id(base: str, existing: dict[str, Any]) -> str:

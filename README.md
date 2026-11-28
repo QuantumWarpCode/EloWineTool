@@ -10,11 +10,14 @@ A universal Linux game launcher that collects the games you already own in one C
 - Runner discovery for Wine forks, Proton/GE-Proton, Steam tools, Waydroid, RetroArch cores, standalone emulators, browsers and native Linux games.
 - Bundled runner catalog with installed/uninstalled status and “recommended” filtering.
 - Game import from Steam, Bottles, Heroic, itch.io, Lutris, ROM folders, APK folders, Minecraft installations and arbitrary folders of `.exe` files.
-- Metadata-only launcher integration: Bottles/Heroic/itch games use the underlying runner; Lutris games are handed back to Lutris so its own prefix/config is preserved.
-- Lightweight prefix records plus `winecfg`, `regedit`, `winetricks` and repair tools for Wine/Proton prefixes.
+- Launcher integration: Bottles/Heroic/itch games use the underlying runner; Lutris games are still handed back to Lutris, with read-only config views and optional backed-up config edits from EloWineTool.
+- Lightweight prefix records plus a structured prefix settings editor, `winecfg`, `regedit`, `winetricks` and repair tools for Wine/Proton prefixes.
+- Winetricks verb browser with search, dry-run, saved verb sets and no bundled verb payloads.
 - Curated fix recipes for a small set of general-purpose Windows compatibility fixes; the third-party files stay outside the repository.
 - Optional wrappers: Gamemode, Gamescope, MangoHud, vkBasalt and UMU.
-- Steam Launch Options reader/writer for per-game Gamescope settings.
+- Steam Launch Options reader/editor with a preview, timestamped backup and explicit confirmation; Steam games still launch through Steam.
+- Lutris config bridge that can inspect and update Wine/Proton version, prefix, environment and DXVK/VKD3D/FSync settings with a preview, backup and explicit confirmation.
+- Read-only configuration views for Bottles, Heroic, itch.io and Lutris.
 - Local cover cache: Steam library art, Lutris/EA App art, Heroic images, Minecraft box art from TheGamesDB, and APK splash screens.
 - Self-update from GitHub in Settings; reinstalls the pipx package and refreshes the desktop entry.
 
@@ -160,14 +163,19 @@ ewt --json games list
 | Area | Examples |
 | --- | --- |
 | Runners | `ewt runners list`, `ewt runners list --installed-only`, `ewt runners list --uninstalled`, `ewt runners info proton-experimental`, `ewt runners refresh`, `ewt runners tools`, `ewt runners enable <id>`, `ewt runners disable <id>` |
-| Prefixes | `ewt prefixes list`, `ewt prefixes create "Test prefix" --runner wine-system --arch win64`, `ewt prefixes winecfg <id>`, `ewt prefixes regedit <id>`, `ewt prefixes winetricks <id> vcrun2022 corefonts`, `ewt prefixes repair <id>`, `ewt prefixes delete <id>` |
+| Prefixes | `ewt prefixes list`, `ewt prefixes create "Test prefix" --runner wine-system --arch win64`, `ewt prefixes config <id>`, `ewt prefixes config <id> windows_version=win10 dxvk=true`, `ewt prefixes winecfg <id>`, `ewt prefixes regedit <id>`, `ewt prefixes repair <id>`, `ewt prefixes delete <id>` |
+| Winetricks | `ewt verbs list --search d3dx9`, `ewt verbs save "DX 9" d3dx9 dxvk`, `ewt verbs sets`, `ewt verbs apply <prefix-id> --set <set-id> --dry-run`, `ewt prefixes winetricks <prefix-id> vcrun2022 --dry-run` |
 | Games | `ewt games list`, `ewt games add "My Game" --exe /path/game.exe --runner wine-system`, `ewt games edit <id> args=-windowed`, `ewt games info <id>`, `ewt games remove <id>` |
 | Import/scan | `ewt games import-steam`, `ewt games import-launchers`, `ewt games import-minecraft`, `ewt games import-roms ~/ROMs`, `ewt games import-apks ~/Downloads`, `ewt games scan ~/Games/Wine` |
 | Launch | `ewt games launch <id> --dry-run`, `ewt games launch <id>`, `ewt games launch <id> --no-wait`, `ewt games desktop <id>` |
-| Steam options | `ewt games steam-launch-options <id>`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%'` |
+| Steam options | `ewt games steam-launch-options <id>`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%' --dry-run`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%' --yes` |
+| Lutris config | `ewt lutris list`, `ewt lutris info <id>`, `ewt lutris edit <id> dxvk=false --dry-run`, `ewt lutris edit <id> wine_version=GE-Proton --yes` |
+| Launcher config | `ewt launchers config`, `ewt launchers config --launcher bottles`, `ewt --json launchers config --id "Test Bottle"` |
 | Fixes | `ewt fixes scan`, `ewt fixes list`, `ewt fixes info <id>`, `ewt fixes edit <id>`, `ewt fixes review <id>`, `ewt fixes apply <id> --game <game-id>`, `ewt fixes applied`, `ewt fixes revert` |
 | Config | `ewt config show`, `ewt config set preferences.gamemode true`, `ewt config edit`, `ewt config paths` |
 | Other | `ewt launchers list`, `ewt minecraft list`, `ewt doctor`, `ewt gui`, `ewt --version` |
+
+External config writes to Steam and Lutris always show a unified diff first. In an interactive terminal you are prompted to confirm; in scripts pass `--yes` after reviewing the preview, or use `--dry-run` to print the diff without writing. Every confirmed write creates a timestamped `.ewt-*.bak` backup beside the original file.
 
 `ewt games add` supports `--exe`, `--rom`, `--apk`, `--runner`, `--steam-appid`, `--game-args`, `--workdir`, `--core` and `--notes`.
 
@@ -179,11 +187,12 @@ ewt --json games list
 - **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. The edit dialog has a **Gamescope** selector on the main form and **More per-game settings** for prefix, Steam handoff, launch command, wrapper overrides, environment variables, platform IDs, cover, source and notes.
 - **Launchers** — inventory of launcher apps/storefront clients with metadata import.
 - **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters.
-- **Prefixes** — prefix records and Wine/Proton tools.
+- **Prefixes** — prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser** and Wine/Proton tools.
+- **Config** — Lutris game config inspector/editor and read-only Bottles/Heroic/itch/Lutris config views.
 - **Fixes** — curated fix recipes and application history.
-- **Settings** — all import actions, paths, wrapper preferences, **Sync Steam launch options** and **Update from GitHub**.
+- **Settings** — all import actions, paths, wrapper preferences, **Edit Steam options**, **Sync Steam launch options** and **Update from GitHub**.
 
-Steam must be fully exited before syncing Launch Options; otherwise Steam can overwrite them when it closes.
+Steam must be fully exited before editing or syncing Launch Options; otherwise Steam can overwrite them when it closes. Lutris config edits and Steam writes show a diff and create a timestamped backup before they touch the original file.
 
 In the game edit dialog, wrapper selectors use **Use global setting**, **Always on** and **Never**. **Use global setting** removes that game's override; **Always on** forces Gamescope even on a handoff. Steam games still need EloWineTool's Gamescope prefix in Steam's own Launch Options, because Steam launches its own process.
 
@@ -228,14 +237,15 @@ ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%
 
 ## Launchers
 
-The **Launchers** tab is an inventory only; launcher apps are never imported as games. Detection covers Steam, Lutris, Bottles, Heroic, itch.io, the Minecraft Launcher and BedrockOnLinux, plus storefront clients installed through Lutris such as EA App, Battle.net, Epic Games Store, GOG Galaxy, Ubisoft Connect, Origin, Rockstar Games Launcher and Riot Client.
+The **Launchers** tab is an inventory plus read-only config views; launcher apps are never imported as games. Detection covers Steam, Lutris, Bottles, Heroic, itch.io, the Minecraft Launcher and BedrockOnLinux, plus storefront clients installed through Lutris such as EA App, Battle.net, Epic Games Store, GOG Galaxy, Ubisoft Connect, Origin, Rockstar Games Launcher and Riot Client.
 
 ```sh
 ewt launchers list
 ewt --json launchers list
+ewt launchers config --launcher lutris
 ```
 
-Bottles/Heroic/itch imports map to the underlying runner. Lutris games are handed back to Lutris with `lutris:rungameid/<id>` or `lutris:rungame/<slug>`, preserving its Wine/Proton version, prefix, environment and launcher protocols. No duplicate EloWineTool prefix is created for those games.
+Bottles/Heroic/itch imports map to the underlying runner. Lutris games are handed back to Lutris with `lutris:rungameid/<id>` or `lutris:rungame/<slug>`. No duplicate EloWineTool prefix is created for those games. The **Config** tab can inspect a Lutris game's Wine/Proton version, prefix, environment and DXVK/VKD3D/FSync/ESync settings, and edit them with a preview, backup and confirmation. Games still launch through Lutris with whatever configuration is present at launch time.
 
 ## Minecraft
 
@@ -369,16 +379,23 @@ ewt config set preferences.gamescope_args "--display-index 0 -f --"
 ```sh
 ewt prefixes list
 ewt prefixes create "My Game prefix" --runner wine-system --arch win64
+ewt prefixes config my-game-prefix
+ewt prefixes config my-game-prefix windows_version=win10 dxvk=true 'dll_overrides=d3d9=n,b'
 ewt prefixes winecfg my-game-prefix
 ewt prefixes regedit my-game-prefix
-ewt prefixes winetricks my-game-prefix vcrun2022 corefonts
+ewt prefixes winetricks my-game-prefix vcrun2022 corefonts --dry-run
 ewt prefixes repair my-game-prefix
 ewt prefixes delete my-game-prefix
+ewt verbs list --search d3dx9
+ewt verbs save "DX 9" d3dx9 dxvk
+ewt verbs apply my-game-prefix --set dx-9
 ```
 
 A lightweight prefix record is created on first launch for Wine/Proton games. `prefixes create` additionally runs `wineboot -u` immediately. Explicit prefixes default to `$XDG_DATA_HOME/elowinetool/prefixes`.
 
-Steam and Lutris handoffs keep using their own prefixes; EloWineTool does not replace them.
+`prefixes config` stores Windows version, DLL overrides, renderer, audio, sync mode, DXVK/VKD3D toggles, virtual desktop, environment variables and notes in the prefix record. Those settings are applied to EloWineTool-managed Wine/Proton launches; Windows version and DXVK/VKD3D can also be turned into winetricks verbs from the **Verb browser**. No verb payloads are bundled with EloWineTool.
+
+Steam and Lutris handoffs keep using their own prefixes; EloWineTool does not replace them. Lutris-owned prefixes can be edited through the Lutris config bridge rather than copied into the local library.
 
 ## Configuration and data locations
 
@@ -449,6 +466,8 @@ ewt games launch <id> --dry-run
 - Fix recipes are conservative; installer/batch actions require review and registry/install actions have no automatic uninstall.
 - Local game state is JSON, not a replacement for Steam/GOG libraries.
 - Launcher import needs the games already installed by Bottles/Heroic/itch/Lutris.
+- Lutris config edits rewrite the YAML file, so comments in that file are not preserved; the original is backed up first.
+- Winetricks verb downloads are performed by the installed `winetricks` tool; EloWineTool supplies verbs and a prefix but bundles no payloads.
 - ROM import guesses cores; review PS2, `.bin`/`.cue` and DOS entries manually.
 - Lepton is aarch64-only and is not used as emulation on x86_64.
 - Waydroid needs its container service; ARM-only APKs need an ARM translation layer.
@@ -482,7 +501,13 @@ src/elowinetool/
   runner_catalog.json              generated catalog of known runner versions
   covers.py                        cover lookup, download and APK splash extraction
   launcher.py                      command construction + wrappers
+  launcher_config.py               read-only launcher config views
+  config_bridge.py                 preview/backup/confirm config writes
+  lutris_config.py                 Lutris config inspector/editor
   prefixes.py                      prefix lifecycle
+  prefix_fields.py                 prefix settings fields
+  steam_config.py                  backed-up Steam Launch Options edits
+  winetricks.py                    verb browser and saved verb sets
   fix_catalog.py                   curated fix definitions
   fixes.py                         recipe refresh/application
   games.py                         import/scan/library helpers
