@@ -7,3 +7,6 @@ dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Local planning scratchpad; intentionally not uploaded.
+PLAN.md
