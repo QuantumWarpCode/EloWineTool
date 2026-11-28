@@ -375,6 +375,7 @@ class TestGameEditorFields(unittest.TestCase):
         self.assertNotIn("steam_appid", fields)
         self.assertNotIn("launch_via_steam", fields)
         self.assertNotIn("protontricks", fields)
+        self.assertNotIn("protontricks_verbs", fields)
         self.assertFalse(is_steam_game({"source": "scan"}, "wine"))
 
     def test_steam_import_shows_app_id_but_not_prefix(self):
@@ -391,6 +392,7 @@ class TestGameEditorFields(unittest.TestCase):
         self.assertIn("steam_appid", fields)
         self.assertIn("umu_gameid", fields)
         self.assertIn("protontricks", fields)
+        self.assertIn("protontricks_verbs", fields)
         self.assertTrue(is_steam_game({"source": "scan"}, "proton"))
 
     def test_runner_specific_fields_are_isolated(self):

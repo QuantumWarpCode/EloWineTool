@@ -516,7 +516,6 @@ class App:
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         for label, callback in (
             ("Add", self.on_add_game), ("Edit", self.on_edit_game), ("Launch", self.on_launch_game),
-            ("Protontricks verbs", self.on_protontricks_verbs),
             ("Desktop entry", self.on_desktop_entry), ("Remove", self.on_remove_game),
         ):
             toolbar.pack_start(self.button(label, callback), False, False, 0)
@@ -632,6 +631,19 @@ class App:
             "Use protontricks-launch with this game's Steam app ID (Proton games only)"
         )
         configuration_row("protontricks", "Protontricks", protontricks)
+        protontricks_verbs = Gtk.Entry()
+        protontricks_verbs.set_placeholder_text("d3dx9 vcrun2022")
+        protontricks_verbs.set_width_chars(28)
+        apply_verbs_button = self.button(
+            "Apply verbs",
+            lambda *_: self._apply_protontricks_verbs_from_editor(
+                preview_game(), protontricks_verbs.get_text(),
+            ),
+        )
+        verbs_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        verbs_box.pack_start(protontricks_verbs, True, True, 0)
+        verbs_box.pack_start(apply_verbs_button, False, False, 0)
+        configuration_row("protontricks_verbs", "Protontricks verbs", verbs_box)
         launch_command = Gtk.Entry(text=config["launch_command"])
         configuration_row("launch_command", "Launch command", launch_command)
 
@@ -690,8 +702,11 @@ class App:
                 label_widget.set_visible(show)
                 widget.set_visible(show)
 
-        for widget in (runner, kind, via_steam, protontricks):
-            widget.connect("changed" if isinstance(widget, self.Gtk.ComboBoxText) else "toggled", apply_visibility)
+        for widget in (runner, kind, steam_appid, via_steam, protontricks):
+            signal = "changed" if isinstance(
+                widget, (self.Gtk.ComboBoxText, self.Gtk.Entry)
+            ) else "toggled"
+            widget.connect(signal, apply_visibility)
 
         dialog.show_all()
         apply_visibility()
@@ -840,21 +855,14 @@ class App:
         self.async_task(task)
         self.ctx.store.update_game(game["id"], {"last_launched": now_iso()})
 
-    def on_protontricks_verbs(self, _widget: Any = None) -> None:
-        row = self.selected(self.games_view)
-        if not row:
-            return
-        game = self.ctx.store.get_game(row[0])
-        if not game:
-            return
+    def _apply_protontricks_verbs_from_editor(self, game: dict[str, Any], text: str) -> None:
+        """Apply verbs entered in the game editor for a Steam Proton game."""
         runner = next((r for r in self.ctx.runners if r.id == game.get("runner_id")), None)
-        if runner and runner.type not in PROTON_TYPES:
+        if not runner or runner.type not in PROTON_TYPES:
             self.show_error("Protontricks verbs are only available for Proton games")
             return
-        text = self._ask_text(
-            "Protontricks verbs", "Winetricks verbs to apply (space separated)",
-        )
-        if not text:
+        if not str(game.get("steam_appid") or "").strip():
+            self.show_error("A Steam app ID is required for Protontricks verbs")
             return
         try:
             verbs = normalize_verbs([text])

@@ -191,7 +191,7 @@ External config writes to Steam, Lutris, prefix drive mappings, performance prof
 `ewt gui` opens these tabs:
 
 - **Home** — cover grid; double-click a cover to launch, or right-click it for a **Launch** / **Edit** menu.
-- **Games** — add, edit, launch, apply Protontricks verbs, create desktop entries and remove games; double-click to launch. The edit dialog shows only settings relevant to the selected runner: Steam app IDs for Steam games, prefixes for Wine/Proton, RetroArch cores for RetroArch, Android fields for Waydroid/Lepton, and launcher handoffs for imported launcher entries. Hidden fields keep their stored values.
+- **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. The edit dialog shows only settings relevant to the selected runner: Steam app IDs for Steam games, prefixes for Wine/Proton, RetroArch cores for RetroArch, Android fields for Waydroid/Lepton, and launcher handoffs for imported launcher entries. Steam Proton games also get a **Protontricks verbs** field directly in that dialog. Hidden fields keep their stored values.
 - **Launchers** — inventory of launcher apps/storefront clients with metadata import.
 - **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters.
 - **Prefixes** — a **Prefixes** page with prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser**, **Run EXE** and **Shortcut** for managed prefixes, plus **Templates**, **Health** (read-only diagnostics), **Programs**, **Drives** and **Backup** sub-tabs.
@@ -219,7 +219,7 @@ Prefix templates capture architecture, runner, and the same config fields as **C
 
 ### Protontricks
 
-For Proton games with a Steam app ID, the game editor offers a **Launch with Protontricks** option. Normal launch then uses `protontricks-launch --appid <id> <exe>` instead of calling Proton directly; Steam handoff and launcher handoff are mutually exclusive with it. The Games toolbar also has **Protontricks verbs**, and the CLI provides `ewt protontricks verbs` and `ewt protontricks launch`. All three preview the exact command and require confirmation before doing anything.
+For Proton games with a Steam app ID, the game editor offers a **Launch with Protontricks** option and a **Protontricks verbs** field with an **Apply verbs** button. Normal launch then uses `protontricks-launch --appid <id> <exe>` instead of calling Proton directly; Steam handoff and launcher handoff are mutually exclusive with it. The CLI provides the same actions through `ewt protontricks verbs` and `ewt protontricks launch`. All three preview the exact command and require confirmation before doing anything.
 
 Protontricks is not bundled or installed by EloWineTool. It is used only when `protontricks`/`protontricks-launch` are already available on the host; verb downloads and installs remain the user's explicit action inside the confirmed Winetricks flow.
 

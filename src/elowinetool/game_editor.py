@@ -74,7 +74,7 @@ def relevant_game_fields(
     if steam:
         fields.update({"steam_appid", "launch_via_steam"})
     if runner_type in PROTON_TYPES and steam:
-        fields.add("protontricks")
+        fields.update({"protontricks", "protontricks_verbs"})
 
     if game.get("launch_command") or _source(game) in HANDOFF_SOURCES:
         fields.add("launch_command")
