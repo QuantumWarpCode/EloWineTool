@@ -27,6 +27,7 @@ from elowinetool.fixes import (  # noqa: E402
     apply_fix,
     generate_recipe,
     get_recipe,
+    load_recipes,
     revert_fix,
     save_recipe,
     scan_fixes_dir,
@@ -477,65 +478,90 @@ class TestCovers(unittest.TestCase):
 
 
 class TestFixGeneration(unittest.TestCase):
-    def test_dll_recipe(self):
+    def test_curated_dll_recipe(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "DSOAL"
             folder.mkdir()
-            (folder / "dsound.dll").write_bytes(b"dll")
-            (folder / "alsoft.ini").write_bytes(b"[general]\n")
-            (folder / "readme.txt").write_text("DSOAL - 3D sound\nFor Fallout NV", encoding="utf-8")
             recipe = generate_recipe(folder)
+            self.assertEqual(recipe.id, "dsoal")
+            self.assertEqual(recipe.name, "DSOAL")
+            self.assertEqual(recipe.origin, "builtin")
             self.assertEqual(recipe.kind, "dll")
             self.assertTrue(recipe.enabled)
             self.assertEqual(recipe.target, "game")
-            self.assertEqual(len(recipe.actions), 2)
-            self.assertTrue(any(a["destination"].endswith("dsound.dll") for a in recipe.actions))
+            self.assertEqual({a["source"] for a in recipe.actions}, {
+                "dsound.dll", "dsoal-aldrv.dll", "alsoft.ini",
+            })
+            self.assertTrue(all(a["destination"].startswith("{game_dir}/") for a in recipe.actions))
 
     def test_installer_needs_review(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "XNA Installer"
             folder.mkdir()
-            (folder / "XNAGS40_setup.exe").write_bytes(b"exe")
             recipe = generate_recipe(folder)
+            self.assertEqual(recipe.id, "xna-installer")
             self.assertEqual(recipe.kind, "installer")
             self.assertFalse(recipe.enabled)
             self.assertFalse(recipe.reviewed)
-            self.assertEqual(recipe.actions[0]["type"], "install")
+            self.assertEqual(recipe.target, "prefix")
+            self.assertEqual([a["type"] for a in recipe.actions], ["install"])
 
-    def test_batch_and_reg(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp) / "Tweak"
-            folder.mkdir()
-            (folder / "install.bat").write_text("echo hi", encoding="utf-8")
-            (folder / "tweak.reg").write_text("Windows Registry Editor Version 5.00", encoding="utf-8")
-            recipe = generate_recipe(folder)
-            types = {a["type"] for a in recipe.actions}
-            self.assertEqual(types, {"batch", "reg"})
-            self.assertFalse(recipe.enabled)
-
-    def test_force_rescan_clears_review_when_actions_become_risky(self):
+    def test_unsupported_folder_is_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             paths = Paths(root / "config", root / "data")
+            paths.ensure()
             fixes = root / "fixes"
-            folder = fixes / "Sound"
-            folder.mkdir(parents=True)
-            (folder / "dsound.dll").write_bytes(b"dll")
+            (fixes / "Windows File Path Limit").mkdir(parents=True)
+            (fixes / "DSOAL").mkdir()
+            created, updated = scan_fixes_dir(fixes, paths)
+            self.assertEqual((created, updated), (1, 0))
+            self.assertEqual([r.id for r in load_recipes(paths)], ["dsoal"])
+            with self.assertRaises(EWTError):
+                generate_recipe(fixes / "Windows File Path Limit")
+
+    def test_unsupported_generated_recipe_is_hidden(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            paths.ensure()
+            unsupported = FixRecipe(
+                id="windows-file-path-limit", name="Windows File Path Limit",
+                source="", origin="generated",
+                actions=[{"type": "copy", "source": "x", "destination": "{game_dir}/x"}],
+            )
+            custom = FixRecipe(id="my-fix", name="My fix", source="", origin="custom")
+            save_recipe(paths, unsupported)
+            save_recipe(paths, custom)
+            self.assertEqual([r.id for r in load_recipes(paths)], ["my-fix"])
+            with self.assertRaises(EWTError):
+                get_recipe(paths, "windows-file-path-limit")
+            self.assertEqual(get_recipe(paths, "my-fix").name, "My fix")
+
+    def test_scan_preserves_review_and_force_resets_curated_recipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            paths.ensure()
+            fixes = root / "fixes"
+            (fixes / "DSOAL").mkdir(parents=True)
 
             self.assertEqual(scan_fixes_dir(fixes, paths), (1, 0))
-            reviewed = get_recipe(paths, "sound")
-            reviewed.enabled = True
+            reviewed = get_recipe(paths, "dsoal")
+            reviewed.enabled = False
             reviewed.reviewed = True
             save_recipe(paths, reviewed)
 
-            (folder / "setup.exe").write_bytes(b"exe")
-            scan_fixes_dir(fixes, paths, force=True)
+            self.assertEqual(scan_fixes_dir(fixes, paths), (0, 1))
+            preserved = get_recipe(paths, "dsoal")
+            self.assertFalse(preserved.enabled)
+            self.assertTrue(preserved.reviewed)
 
-            refreshed = get_recipe(paths, "sound")
-            self.assertFalse(refreshed.enabled)
-            self.assertFalse(refreshed.reviewed)
-            self.assertEqual({action["type"] for action in refreshed.actions}, {"copy", "install"})
-            self.assertIn("risky actions", refreshed.notes)
+            scan_fixes_dir(fixes, paths, force=True)
+            forced = get_recipe(paths, "dsoal")
+            self.assertTrue(forced.enabled)
+            self.assertFalse(forced.reviewed)
+            self.assertEqual(forced.origin, "builtin")
 
 
 class TestFixSafety(unittest.TestCase):

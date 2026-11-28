@@ -12,7 +12,7 @@ A universal Linux game launcher that collects the games you already own in one C
 - Game import from Steam, Bottles, Heroic, itch.io, Lutris, ROM folders, APK folders, Minecraft installations and arbitrary folders of `.exe` files.
 - Metadata-only launcher integration: Bottles/Heroic/itch games use the underlying runner; Lutris games are handed back to Lutris so its own prefix/config is preserved.
 - Lightweight prefix records plus `winecfg`, `regedit`, `winetricks` and repair tools for Wine/Proton prefixes.
-- Recipe-driven fix system generated from a folder of DLLs, registry files and installers.
+- Curated fix recipes for a small set of general-purpose Windows compatibility fixes; the third-party files stay outside the repository.
 - Optional wrappers: Gamemode, Gamescope, MangoHud, vkBasalt and UMU.
 - Steam Launch Options reader/writer for per-game Gamescope settings.
 - Local cover cache: Steam library art, Lutris/EA App art, Heroic images, Minecraft box art from TheGamesDB, and APK splash screens.
@@ -281,7 +281,18 @@ Common ROM extensions are mapped to RetroArch cores. Standalone runners are used
 
 ## Fix recipes
 
-Recipes are generated from the configured fixes directory. By default this is `~/.local/share/elowinetool/fixes` (or `$XDG_DATA_HOME/elowinetool/fixes`); point it at your own collection if needed:
+EloWineTool ships curated recipes for general-purpose Windows game fixes. No third-party DLLs, installers, archives or license files are included in this repository. Put the upstream packages you have obtained yourself in the configured fixes directory under these exact folder names. By default this is `~/.local/share/elowinetool/fixes` (or `$XDG_DATA_HOME/elowinetool/fixes`):
+
+| Folder | Fix | Where to find it |
+| --- | --- | --- |
+| `dgVoodoo` | DirectX/Glide wrapper for older games | <http://dege.fw.hu/dgVoodoo2/> |
+| `DSOAL` | DirectSound3D to OpenAL Soft wrapper | <http://satsun.org/audio/> |
+| `GLDirect` | `opengl32.dll` wrapper for old OpenGL games | Legacy GLDirect distribution |
+| `MesaforWin` | Software OpenGL fallback | <http://mesa.fdossena.com/> |
+| `RPGMaker Installers` | RPG Maker RTP runtimes | Official RPG Maker installer distributions |
+| `XNA Installer` | XNA Game Studio 4.0 runtime | Microsoft XNA Game Studio 4.0 Refresh installer |
+
+Then scan and list the available recipes:
 
 ```sh
 ewt config set fixes_dir /path/to/your/fixes
@@ -289,20 +300,21 @@ ewt fixes scan
 ewt fixes list
 ```
 
-Recipes are generated once and not overwritten unless you pass `--force`. Supported actions:
+Only those curated folders are turned into recipes; other folders in the fixes directory are ignored. Built-in definitions are refreshed on each scan. A scan preserves an existing review/enabled state while the effective actions are unchanged; pass `--force` to reset curated recipes to their published defaults. Hand-written recipes with `origin: "custom"` are never overwritten by a scan.
+
+The curated recipes use these actions:
 
 | Action | Meaning |
 | --- | --- |
 | `copy` | Copy a DLL/config into the game directory |
-| `reg` | Import a `.reg` with `regedit /S` in the prefix |
-| `install` | Run an `.exe`/`.msi` installer in the prefix |
-| `batch` | Run a `.bat` with `cmd /C` in the prefix |
-| `note` | Human-readable instruction only |
+| `install` | Run an `.exe` installer in the prefix |
+
+Custom recipes may additionally use `reg`, `batch` and `note` actions.
 
 Safety rules:
 
 - Nothing runs automatically; you choose the fix, target game/prefix and runner.
-- Recipes containing installers or batch files start disabled until reviewed.
+- Recipes containing installers or batch files start disabled until reviewed. Of the curated fixes, the RPG Maker and XNA installers start disabled.
 - `copy` actions back up overwritten files; `ewt fixes revert` restores them.
 - Registry/install/batch actions cannot be automatically uninstalled.
 
@@ -464,7 +476,8 @@ src/elowinetool/
   covers.py                        cover lookup, download and APK splash extraction
   launcher.py                      command construction + wrappers
   prefixes.py                      prefix lifecycle
-  fixes.py                         recipe generation/application
+  fix_catalog.py                   curated fix definitions
+  fixes.py                         recipe refresh/application
   games.py                         import/scan/library helpers
   launchers.py                     Bottles/Heroic/itch/Lutris metadata import
   minecraft.py                     Java/Bedrock detection

@@ -6,10 +6,12 @@ import json
 import re
 import shlex
 import shutil
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from .fix_catalog import BuiltinFix, FIX_BY_FOLDER, SUPPORTED_FIX_IDS
 from .launcher import run_prefix_tool
 from .models import PREFIX_TYPES, FixRecipe, Runner
 from .paths import Paths
@@ -19,18 +21,7 @@ from .store import Store
 from .utils import EWTError, expand, now_iso, read_json, run_command, slugify, write_json
 
 
-DLL_NAMES = {
-    "dsound.dll", "d3d8.dll", "d3d9.dll", "d3d10.dll", "d3d10core.dll",
-    "d3d10_1.dll", "d3d11.dll", "dxgi.dll", "ddraw.dll", "opengl32.dll",
-    "winplay.dll", "wined3d.dll", "libwine.dll", "glide.dll", "glide2x.dll",
-    "glide3x.dll", "3dfxspl2.dll", "3dfxspl3.dll",
-}
-CONFIG_SUFFIXES = {".ini", ".conf"}
-INSTALLER_SUFFIXES = {".exe", ".msi"}
-README_NAMES = (
-    "readme.txt", "read me.txt", "readme.md", "readme.html",
-    "00readme2.txt", "readme_dsoal.txt", "notes.txt",
-)
+MANAGED_ORIGINS = frozenset({"builtin", "generated"})
 
 
 # -- storage ------------------------------------------------------------
@@ -42,15 +33,15 @@ def load_recipes(paths: Paths) -> list[FixRecipe]:
     recipes: list[FixRecipe] = []
     for file in sorted(paths.recipes_dir.glob("*.json")):
         data = read_json(file, None)
-        if isinstance(data, dict):
+        if isinstance(data, dict) and _recipe_supported(data, file.stem):
             recipes.append(FixRecipe.from_dict(data))
     return recipes
 
 
 def get_recipe(paths: Paths, fix_id: str) -> FixRecipe:
     recipe = read_json(recipe_file(paths, fix_id), None)
-    if not isinstance(recipe, dict):
-        raise EWTError(f"Unknown fix recipe {fix_id!r}")
+    if not isinstance(recipe, dict) or not _recipe_supported(recipe, fix_id):
+        raise EWTError(f"Unknown or unsupported fix recipe {fix_id!r}")
     return FixRecipe.from_dict(recipe)
 
 
@@ -72,15 +63,20 @@ def open_recipe_in_editor(paths: Paths, fix_id: str) -> None:
 
 
 # -- generation ---------------------------------------------------------
-def _is_risky(actions: list[dict[str, Any]], tags: list[str]) -> bool:
-    return (
-        any(action.get("type") in {"install", "batch"} for action in actions)
-        or "driver" in tags
-    )
+def _recipe_supported(data: dict[str, Any], fallback_id: str = "") -> bool:
+    """Hide unsupported generated recipes while preserving user-authored ones."""
+    origin = data.get("origin", "generated")
+    if origin not in MANAGED_ORIGINS:
+        return True
+    fix_id = str(data.get("id") or fallback_id or "")
+    return fix_id in SUPPORTED_FIX_IDS
 
 
 def _recipe_is_risky(recipe: FixRecipe) -> bool:
-    return _is_risky(recipe.actions, recipe.tags)
+    return (
+        any(action.get("type") in {"install", "batch"} for action in recipe.actions)
+        or "driver" in recipe.tags
+    )
 
 
 def _recipe_signature(recipe: FixRecipe) -> str:
@@ -93,229 +89,67 @@ def _recipe_signature(recipe: FixRecipe) -> str:
     }, sort_keys=True)
 
 
+def builtin_recipe(spec: BuiltinFix, folder: Path) -> FixRecipe:
+    """Create a recipe from a curated definition and its external source folder."""
+    return FixRecipe(
+        id=spec.id,
+        name=spec.name,
+        source=str(folder),
+        kind=spec.kind,
+        description=spec.description,
+        notes=spec.notes,
+        enabled=spec.enabled,
+        reviewed=False,
+        target=spec.target,
+        actions=[deepcopy(action) for action in spec.actions],
+        tags=list(spec.tags),
+        origin="builtin",
+    )
+
+
+def generate_recipe(folder: Path) -> FixRecipe:
+    """Build the curated recipe for a supported folder name."""
+    spec = FIX_BY_FOLDER.get(folder.name)
+    if not spec:
+        raise EWTError(f"Unsupported fix folder {folder.name!r}")
+    return builtin_recipe(spec, folder)
+
+
 def scan_fixes_dir(fixes_dir: str | Path, paths: Paths, force: bool = False) -> tuple[int, int]:
-    """Generate recipes for every top-level folder in the fixes directory."""
+    """Refresh recipes only for curated fixes found in the fixes directory."""
     root = expand(fixes_dir)
     if not root.is_dir():
         raise EWTError(f"Fixes directory not found: {root}")
     created = 0
     updated = 0
     for folder in sorted(child for child in root.iterdir() if child.is_dir()):
-        fix_id = slugify(folder.name)
-        existing = recipe_file(paths, fix_id).is_file()
-        if existing and not force:
+        spec = FIX_BY_FOLDER.get(folder.name)
+        if not spec:
             continue
-        recipe = generate_recipe(folder)
-        if existing:
-            old = get_recipe(paths, fix_id)
+        file = recipe_file(paths, spec.id)
+        existing = read_json(file, None) if file.is_file() else None
+        recipe = builtin_recipe(spec, folder)
+        if isinstance(existing, dict):
+            old = FixRecipe.from_dict(existing)
+            if old.origin not in MANAGED_ORIGINS:
+                continue
             unchanged = _recipe_signature(old) == _recipe_signature(recipe)
-            # Only carry user review state across when the applicable actions
-            # did not change. A newly added installer/batch action must be
-            # reviewed again before it can run.
-            recipe.reviewed = old.reviewed and unchanged
-            recipe.enabled = old.enabled if unchanged else recipe.enabled
-            recipe.notes = old.notes
-            recipe.origin = old.origin
-            if not unchanged and _recipe_is_risky(recipe):
-                warning = "Recipe changed and now contains risky actions; review before enabling."
-                recipe.notes = "\n".join(filter(None, (recipe.notes, warning)))
-        save_recipe(paths, recipe)
-        if existing:
+            if unchanged and not force:
+                recipe.reviewed = old.reviewed
+                recipe.enabled = old.enabled
+                recipe.notes = old.notes
+            else:
+                if not unchanged and _recipe_is_risky(recipe):
+                    warning = "Recipe changed and now contains risky actions; review before enabling."
+                    recipe.notes = "\n".join(filter(None, (recipe.notes, warning)))
+                recipe.enabled = spec.enabled
+                recipe.reviewed = False
+            save_recipe(paths, recipe)
             updated += 1
         else:
+            save_recipe(paths, recipe)
             created += 1
     return created, updated
-
-
-def generate_recipe(folder: Path) -> FixRecipe:
-    fix_id = slugify(folder.name)
-    files = [p for p in folder.rglob("*") if p.is_file()]
-
-    def relative(path: Path) -> str:
-        return str(path.relative_to(folder))
-
-    actions: list[dict[str, Any]] = []
-    notes: list[str] = []
-    tags: list[str] = []
-
-    dlls = [p for p in files if p.suffix.lower() == ".dll"]
-    grouped_dlls, dll_notes = _group_dlls(dlls)
-    notes.extend(dll_notes)
-    for name, variants in grouped_dlls.items():
-        target = "{game_dir}/" + variants[0][1].name
-        if name not in DLL_NAMES:
-            notes.append(f"Unrecognized DLL {variants[0][1].name}: verify the destination before applying.")
-        for arch, dll in variants:
-            action: dict[str, Any] = {
-                "type": "copy",
-                "source": relative(dll),
-                "destination": target,
-                "note": "Game-local DLL override",
-            }
-            if arch:
-                action["arch"] = arch
-            actions.append(action)
-    if dlls:
-        tags.append("dll")
-
-    configs = [p for p in files if p.suffix.lower() in CONFIG_SUFFIXES]
-    seen_configs: set[str] = set()
-    for config in sorted(configs):
-        if config.name.lower() in seen_configs:
-            continue
-        seen_configs.add(config.name.lower())
-        actions.append({
-            "type": "copy",
-            "source": relative(config),
-            "destination": "{game_dir}/" + config.name,
-            "note": "Configuration file - edit if needed",
-        })
-    if configs:
-        tags.append("config")
-
-    regs = sorted(p for p in files if p.suffix.lower() == ".reg")
-    for reg in regs:
-        actions.append({"type": "reg", "file": relative(reg)})
-    if regs:
-        tags.append("registry")
-
-    batches = sorted(p for p in files if p.suffix.lower() == ".bat")
-    installers_bat = [p for p in batches if "install" in p.name.lower()]
-    for bat in installers_bat:
-        actions.append({
-            "type": "batch",
-            "file": relative(bat),
-            "note": "Run the batch file inside the prefix; review it first.",
-        })
-    if installers_bat:
-        tags.append("batch")
-    if len(batches) > len(installers_bat):
-        notes.append("Additional batch files found: " + ", ".join(
-            relative(p) for p in batches if p not in installers_bat
-        ))
-
-    exes = [p for p in files if p.suffix.lower() in INSTALLER_SUFFIXES]
-    installer_words = (
-        "setup", "install", "redist", "xna", "flash", "vbaudio", "dotnet",
-        "directx", "vcredist", "msi", "dxwebsetup",
-    )
-    installers = [
-        p for p in exes
-        if any(word in p.name.lower() for word in installer_words)
-        or "installer" in folder.name.lower()
-    ]
-    for installer in sorted(installers, key=lambda p: p.name):
-        actions.append({
-            "type": "install",
-            "file": relative(installer),
-            "args": "",
-            "note": "Windows installer - no automated uninstall is provided.",
-        })
-    if installers:
-        tags.append("installer")
-    if len(exes) > len(installers):
-        notes.append("Other executables found: " + ", ".join(
-            relative(p) for p in exes if p not in installers
-        ))
-
-    archives = [p for p in files if p.suffix.lower() in {".zip", ".rar", ".7z", ".tar", ".gz"}]
-    if archives:
-        notes.append("Archives included (extract manually): " + ", ".join(relative(p) for p in archives))
-        tags.append("archive")
-    drivers = [p for p in files if p.suffix.lower() in {".sys", ".inf", ".cat"}]
-    if drivers:
-        notes.append("Contains Windows driver files - not usable inside Wine.")
-        tags.append("driver")
-        if actions:
-            notes.append("Driver recipes are disabled by default; review before enabling.")
-    if any(p.suffix.lower() in {".sdb"} for p in files):
-        notes.append("Contains an Application Compatibility database (.sdb); install via the included batch file.")
-    if not actions:
-        notes.append("No automatically applicable action detected. Use this recipe as a manual instruction.")
-
-    kind = _classify(tags)
-    description = _description(folder, notes)
-
-    # Installers and batch files are disabled until the user reviews them.
-    risky = _is_risky(actions, tags)
-    return FixRecipe(
-        id=fix_id,
-        name=folder.name,
-        source=str(folder),
-        kind=kind,
-        description=description,
-        notes="\n".join(notes),
-        enabled=bool(actions) and not risky,
-        reviewed=False,
-        target="game" if kind in {"dll", "config"} else "prefix",
-        actions=actions,
-        tags=tags,
-        origin="generated",
-    )
-
-
-def _group_dlls(dlls: list[Path]) -> tuple[dict[str, list[tuple[str | None, Path]]], list[str]]:
-    """Select one DLL per architecture instead of copying every variant over the same file."""
-    grouped: dict[str, list[Path]] = {}
-    for dll in dlls:
-        grouped.setdefault(dll.name.lower(), []).append(dll)
-    notes: list[str] = []
-    result: dict[str, list[tuple[str | None, Path]]] = {}
-    for name, candidates in grouped.items():
-        if len(candidates) == 1:
-            result[name] = [(None, candidates[0])]
-            continue
-        selected: dict[str, Path] = {}
-        for dll in sorted(candidates):
-            parts = {part.lower() for part in dll.parts}
-            if parts & {"arm64", "aarch64"}:
-                continue
-            arch = None
-            if parts & {"x86", "i386", "i686", "32bit", "32-bit"}:
-                arch = "win32"
-            elif parts & {"x64", "amd64", "x86_64", "64bit", "64-bit"}:
-                arch = "win64"
-            if arch and arch not in selected:
-                selected[arch] = dll
-        if not selected:
-            selected["win64"] = candidates[0]
-            notes.append(f"Multiple variants of {name} found with no architecture hint; using {candidates[0].name}.")
-        result[name] = [(arch, path) for arch, path in sorted(selected.items(), reverse=True)]
-    return result, notes
-
-
-def _classify(tags: list[str]) -> str:
-    if "dll" in tags:
-        return "dll"
-    if "registry" in tags:
-        return "registry"
-    if "installer" in tags:
-        return "installer"
-    if "batch" in tags:
-        return "batch"
-    if "config" in tags:
-        return "config"
-    return "manual"
-
-
-def _description(folder: Path, notes: list[str]) -> str:
-    for name in README_NAMES:
-        candidate = folder / name
-        if not candidate.is_file():
-            continue
-        try:
-            lines = [
-                line.strip() for line in candidate.read_text(encoding="utf-8", errors="replace").splitlines()
-                if line.strip()
-            ]
-        except OSError:
-            continue
-        if lines:
-            text = " ".join(lines[:3])
-            return text[:300] + ("..." if len(text) > 300 else "")
-    if notes:
-        return notes[0][:300]
-    return f"Fix collection from {folder.name}"
 
 
 # -- applying / reverting ------------------------------------------------

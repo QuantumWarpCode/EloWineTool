@@ -643,7 +643,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     fixes = sub.add_parser("fixes", help="manage fix recipes")
     fixes_sub = fixes.add_subparsers(dest="action", required=True)
-    f_scan = fixes_sub.add_parser("scan"); f_scan.add_argument("--force", action="store_true")
+    f_scan = fixes_sub.add_parser("scan"); f_scan.add_argument("--force", action="store_true", help="rebuild curated recipes and reset their review state")
     fixes_sub.add_parser("list")
     f_info = fixes_sub.add_parser("info"); f_info.add_argument("id")
     f_edit = fixes_sub.add_parser("edit"); f_edit.add_argument("id")
