@@ -173,11 +173,15 @@ ewt --json games list
 | Steam options | `ewt games steam-launch-options <id>`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%' --dry-run`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%' --yes` |
 | Lutris config | `ewt lutris list`, `ewt lutris info <id>`, `ewt lutris edit <id> dxvk=false --dry-run`, `ewt lutris edit <id> wine_version=GE-Proton --yes` |
 | Launcher config | `ewt launchers config`, `ewt launchers config --launcher bottles`, `ewt --json launchers config --id "Test Bottle"` |
-| Fixes | `ewt fixes scan`, `ewt fixes list`, `ewt fixes info <id>`, `ewt fixes edit <id>`, `ewt fixes review <id>`, `ewt fixes apply <id> --game <game-id>`, `ewt fixes applied`, `ewt fixes revert` |
+| Fixes | `ewt fixes scan`, `ewt fixes list`, `ewt fixes info <id>`, `ewt fixes edit <id>`, `ewt fixes review <id>`, `ewt fixes apply <id> --game <game-id>`, `ewt fixes suggest --prefix <id>`, `ewt fixes applied`, `ewt fixes revert` |
+| Programs | `ewt programs scan <prefix-id>`, `ewt programs add <prefix-id> <program-id> --dry-run`, `ewt programs shortcut <prefix-id> <program-id> --dry-run` |
+| Drives | `ewt drives list <prefix-id>`, `ewt drives add <prefix-id> D /path --dry-run`, `ewt drives remove <prefix-id> D --dry-run` |
+| Backup | `ewt backup export <prefix-id> ~/backups/prefix.tar.gz --files --dry-run`, `ewt backup restore ~/backups/prefix.tar.gz --prefix <id> --dry-run` |
+| Profiles | `ewt profiles list`, `ewt profiles save "Fast" --mangohud --fsr --sync-mode fsync`, `ewt profiles dry-run <id> --game <game-id>`, `ewt profiles apply <id> --game <game-id> --yes`, `ewt profiles export ~/config.json --dry-run`, `ewt profiles import ~/config.json --dry-run` |
 | Config | `ewt config show`, `ewt config set preferences.gamemode true`, `ewt config edit`, `ewt config paths` |
 | Other | `ewt launchers list`, `ewt minecraft list`, `ewt doctor`, `ewt gui`, `ewt --version` |
 
-External config writes to Steam and Lutris always show a unified diff first. In an interactive terminal you are prompted to confirm; in scripts pass `--yes` after reviewing the preview, or use `--dry-run` to print the diff without writing. Every confirmed write creates a timestamped `.ewt-*.bak` backup beside the original file.
+External config writes to Steam, Lutris, prefix drive mappings, performance profiles and imported libraries always show a preview first. In an interactive terminal you are prompted to confirm; in scripts pass `--yes` after reviewing the preview, or use `--dry-run` to print it without writing. Every confirmed write creates a timestamped `.ewt-*.bak` backup beside the original file. Prefix backups and exported config profiles go only to a location you choose outside the repository.
 
 `ewt games add` supports `--exe`, `--rom`, `--apk`, `--runner`, `--steam-appid`, `--game-args`, `--workdir`, `--core` and `--notes`.
 
@@ -189,24 +193,19 @@ External config writes to Steam and Lutris always show a unified diff first. In 
 - **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. The edit dialog has a **Gamescope** selector on the main form and **More per-game settings** for prefix, Steam handoff, launch command, wrapper overrides, environment variables, platform IDs, cover, source and notes.
 - **Launchers** — inventory of launcher apps/storefront clients with metadata import.
 - **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters.
-- **Prefixes** — a **Prefixes** page with prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser**, **Run EXE** and **Shortcut** for managed prefixes, plus **Templates** (save/apply/clone profiles) and **Health** (read-only diagnostics) sub-tabs. Reserved sub-tabs: **Programs**, **Drives** and **Backup**.
-- **Config** — a **Lutris** page (game config inspector/editor), a **Launchers** page (read-only Bottles/Heroic/itch/Lutris config views) and a reserved **Profiles** page.
-- **Fixes** — curated fix recipes and application history.
-- **Settings** — all import actions, paths, wrapper preferences, **Edit Steam options**, **Sync Steam launch options** and **Update from GitHub**.
+- **Prefixes** — a **Prefixes** page with prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser**, **Run EXE** and **Shortcut** for managed prefixes, plus **Templates**, **Health** (read-only diagnostics), **Programs**, **Drives** and **Backup** sub-tabs.
+- **Config** — a **Lutris** page (game config inspector/editor), a **Launchers** page (read-only Bottles/Heroic/itch/Lutris config views) and a **Profiles** page for reusable performance presets.
+- **Fixes** — curated fix recipes, application history and a read-only **Suggest fixes** action.
+- **Settings** — all import actions, paths, wrapper preferences, **Edit Steam options**, **Sync Steam launch options**, portable config **Export/Import** and **Update from GitHub**.
 
 Steam must be fully exited before editing or syncing Launch Options; otherwise Steam can overwrite them when it closes. Lutris config edits and Steam writes show a diff and create a timestamped backup before they touch the original file.
 
 ### Reserved GUI slots
 
-The layout deliberately leaves labelled, inert slots for the local feature roadmap, so planned features get a stable home without another redesign. Disabled buttons explain the plan item in their tooltip; nothing is installed, downloaded or written by these placeholders. Tier 1 items 2 and 5 and Tier 2 item 6 are now implemented above and no longer have reserved slots.
+The layout still leaves one labelled, inert slot for the local feature roadmap, so a planned feature has a stable home without another redesign. The disabled control explains the plan item in its tooltip. Tier 1 items 2 and 5 and all of Tier 2 are now implemented and no longer have reserved slots.
 
 | Slot | Location | Planned feature |
 | --- | --- | --- |
-| Programs | Prefixes sub-tab | Installed-programs inventory (Tier 2 item 8) |
-| Drives | Prefixes sub-tab | Drive-letter mapping manager (Tier 2 item 9) |
-| Backup | Prefixes sub-tab | Prefix backup and restore profiles (Tier 2 item 7) |
-| Profiles | Config sub-tab | Performance profiles and config export/import (Tier 2 items 11-12) |
-| Suggest fixes | Fixes toolbar | Dependency and fix suggestions (Tier 2 item 10) |
 | Controller handoff | Game edit dialog | Controller profile notes for Steam Input/Gamescope (Tier 3 item 14) |
 
 Scope-expanding plan items (Lutris install scripts, PlayOnLinux online installers and runner downloaders) deliberately have no GUI slot; they still need an explicit scope decision before any interface is built.
@@ -220,6 +219,22 @@ Prefix templates capture architecture, runner, and the same config fields as **C
 ### Prefix health
 
 `ewt prefixes health <id>` (and the **Health** sub-tab) checks the prefix directory, `drive_c`, architecture, configured runner, Gecko/Mono hints, DLL overrides, prefix environment, drive mappings and broken EloWineTool shortcuts. It is strictly read-only: no files are created, no configuration is written, and no repairs are performed. Missing Gecko/Mono is reported as a hint only, since Wine can also use system packages.
+
+### Programs, drives and backups
+
+`ewt programs scan <prefix-id>` (and the **Programs** sub-tab) lists programs found in Wine registry uninstall keys and in `Program Files` folders. **Add as game** creates a normal EloWineTool game entry and **Create shortcut** creates a desktop shortcut. Both require confirmation; scanning alone never changes a prefix.
+
+`ewt drives list <prefix-id>` shows `dosdevices` mappings. `add` and `remove` are limited to EloWineTool-managed prefixes, reject `C:`, require an existing target, show a preview and write a timestamped backup of the previous symlink before changing it.
+
+`ewt backup export <prefix-id> <target>` writes a `.tar.gz` archive to a location you choose outside the repository. Metadata is always included; `--files` adds prefix files for managed prefixes only. `ewt backup restore <archive>` validates archive members for path traversal, moves the existing prefix directory to a timestamped `.bak` sibling, and backs up the library state before restoring.
+
+### Profiles, portability and suggestions
+
+`ewt profiles save "Fast" --mangohud --fsr --sync-mode fsync` stores a preset in settings. A preset can be previewed with `ewt profiles dry-run <id>`, applied to a game, a prefix or global preferences with `ewt profiles apply <id>`, and removed with `ewt profiles remove <id>`. Presets reuse the existing wrapper and environment fields rather than adding a new launch path.
+
+`ewt profiles export <target>` writes a portable JSON profile of games, prefixes, verb sets, templates and preferences. Personal paths and credential-like fields are scrubbed, and exports are refused inside the repository. `ewt profiles import <source>` is additive: existing records keep their IDs, preferences are untouched, and the library state is backed up first.
+
+`ewt fixes suggest --prefix <id>` (or the **Suggest fixes** button in the GUI) offers advisory verbs and fixes based on local game/prefix metadata and missing DLL hints. It never installs anything; use the existing verb and fix flows, which keep their dry-run and confirmation steps, to act on a suggestion.
 
 In the game edit dialog, wrapper selectors use **Use global setting**, **Always on** and **Never**. **Use global setting** removes that game's override; **Always on** forces Gamescope even on a handoff. Steam games still need EloWineTool's Gamescope prefix in Steam's own Launch Options, because Steam launches its own process.
 

@@ -17,8 +17,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from elowinetool import __version__  # noqa: E402
 from elowinetool.catalog import MISSING_BINARY, filter_runners, load_catalog, merge_catalog  # noqa: E402
-from elowinetool.cli import build_parser, cmd_games, cmd_lutris, cmd_prefixes  # noqa: E402
+from elowinetool.cli import (  # noqa: E402
+    build_parser,
+    cmd_backup,
+    cmd_drives,
+    cmd_games,
+    cmd_lutris,
+    cmd_prefixes,
+    cmd_profiles,
+    cmd_programs,
+)
 from elowinetool.config_bridge import FileChange, apply_changes, preview_changes  # noqa: E402
+from elowinetool.config_profiles import (  # noqa: E402
+    create_profile,
+    export_profile,
+    import_preview,
+    import_profile,
+    read_profile,
+    sanitize,
+)
+from elowinetool.dependency_suggestions import describe_suggestions, suggest  # noqa: E402
+from elowinetool.drive_manager import (  # noqa: E402
+    apply_change as apply_drive_change,
+    describe_change as describe_drive_change,
+    describe_drives,
+    list_drives,
+    propose_add as propose_drive_add,
+    propose_remove as propose_drive_remove,
+)
 from elowinetool.covers import (  # noqa: E402
     _apk_splash_cover,
     _minecraft_cover_url,
@@ -80,6 +106,12 @@ from elowinetool.lutris_config import (  # noqa: E402
 )
 from elowinetool.minecraft import detect_minecraft, import_minecraft  # noqa: E402
 from elowinetool.models import EMULATOR_TYPES, PREFIX_TYPES, STEAM_TOOL_TYPES, WINE_TYPES, FixRecipe, Runner  # noqa: E402
+from elowinetool.performance_profiles import (  # noqa: E402
+    apply_profile as apply_performance_profile,
+    normalize_profile as normalize_performance_profile,
+    profile_env,
+    save_profile as save_performance_profile,
+)
 from elowinetool.paths import Paths, _migrate_legacy  # noqa: E402
 from elowinetool.prefix_fields import (  # noqa: E402
     build_prefix_changes,
@@ -111,7 +143,19 @@ from elowinetool.prefix_templates import (  # noqa: E402
     template_from_prefix,
     template_verbs,
 )
+from elowinetool.prefix_backup import (  # noqa: E402
+    describe_export,
+    read_archive,
+    restore_prefix,
+    export_prefix,
+)
 from elowinetool.prefixes import create_prefix, prefix_paths  # noqa: E402
+from elowinetool.program_inventory import (  # noqa: E402
+    describe_programs,
+    parse_registry_uninstall,
+    program_game,
+    scan_programs,
+)
 from elowinetool.steam_config import apply_options, propose_changes, propose_mapping_changes  # noqa: E402
 from elowinetool.settings import Settings  # noqa: E402
 from elowinetool.store import Store  # noqa: E402
@@ -2433,10 +2477,7 @@ class TestPlannedGuiSlots(unittest.TestCase):
 
     @unittest.skipIf(not PLANNED_GUI_SLOTS, GUI_IMPORT_ERROR or "GUI unavailable")
     def test_every_roadmap_slot_is_documented(self):
-        expected = {
-            "programs", "drives", "backup", "suggestions",
-            "profiles", "portability", "controller",
-        }
+        expected = {"controller"}
         self.assertEqual(set(PLANNED_GUI_SLOTS), expected)
         for key, info in PLANNED_GUI_SLOTS.items():
             with self.subTest(slot=key):
@@ -2446,8 +2487,8 @@ class TestPlannedGuiSlots(unittest.TestCase):
 
     @unittest.skipIf(not PLANNED_GUI_SLOTS, GUI_IMPORT_ERROR or "GUI unavailable")
     def test_slot_note_identifies_the_plan_item(self):
-        self.assertIn("Tier 2 item 8", planned_slot_note("programs"))
-        self.assertIn("Installed-programs inventory", planned_slot_note("programs"))
+        self.assertIn("Tier 3 item 14", planned_slot_note("controller"))
+        self.assertIn("Controller profile handoff", planned_slot_note("controller"))
 
 
 class TestPrefixHealth(unittest.TestCase):
@@ -2685,6 +2726,409 @@ class TestPrefixRun(unittest.TestCase):
         self.assertIn("Name=Demo", text)
         self.assertIn("ewt prefixes run main", text)
         self.assertIn("--flag", text)
+
+
+class TestSettingsIsolation(unittest.TestCase):
+    def test_nested_defaults_are_not_shared_between_instances(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            first = Settings(paths)
+            second = Settings(paths)
+            first.set("preferences.dxvk_hud", "fps")
+            self.assertEqual(second.get("preferences.dxvk_hud"), "")
+
+
+class _Tier2Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.paths = Paths(self.root / "config", self.root / "data")
+        self.store = Store(self.paths)
+        self.settings = Settings(self.paths)
+        self.store.save()
+        self.settings.save()
+        self.prefix_dir = self.root / "prefixes" / "main"
+        (self.prefix_dir / "drive_c" / "windows" / "system32").mkdir(parents=True)
+        (self.prefix_dir / "dosdevices").mkdir()
+        (self.prefix_dir / "dosdevices" / "c:").symlink_to("../drive_c")
+        self.prefix = {
+            "id": "main", "name": "Main", "path": str(self.prefix_dir),
+            "arch": "win64", "runner_id": "wine-test", "config": {"dxvk": True},
+        }
+        self.store.add_prefix(dict(self.prefix))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+
+class TestProgramInventory(_Tier2Base):
+    def test_parses_wine_registry_uninstall_keys(self):
+        text = r'''[Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Demo]
+"DisplayName"="Demo Game"
+"DisplayVersion"="1.2"
+"InstallLocation"="C:\\Program Files\\Demo"
+
+[Software\\Classes\\Other]
+"DisplayName"="Should be ignored"
+'''
+        records = parse_registry_uninstall(text)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["registry_key"], "Demo")
+        self.assertEqual(records[0]["displayname"], "Demo Game")
+        self.assertEqual(records[0]["displayversion"], "1.2")
+
+    def test_scan_finds_directory_programs_without_writing(self):
+        game_dir = self.prefix_dir / "drive_c" / "Program Files" / "Demo"
+        game_dir.mkdir(parents=True)
+        (game_dir / "Demo.exe").write_bytes(b"MZ")
+        before = {str(item) for item in self.prefix_dir.rglob("*")}
+        programs = scan_programs(self.prefix)
+        after = {str(item) for item in self.prefix_dir.rglob("*")}
+        self.assertEqual(before, after)
+        self.assertEqual(len(programs), 1)
+        self.assertEqual(programs[0]["name"], "Demo")
+        self.assertEqual(programs[0]["source"], "directory")
+        self.assertIn("Demo.exe", programs[0]["exe_candidates"][0])
+        self.assertIn("Demo", describe_programs(programs))
+
+    def test_program_game_is_unsaved_and_keeps_prefix(self):
+        program = {
+            "id": "demo", "name": "Demo", "exe_candidates": ["/tmp/Demo.exe"],
+            "prefix_id": "main",
+        }
+        game = program_game(program, self.prefix)
+        self.assertEqual(game["source"], "program-inventory")
+        self.assertEqual(game["prefix_id"], "main")
+        self.assertEqual(game["exe"], "/tmp/Demo.exe")
+        self.assertIsNone(self.store.get_game(game["id"]))
+
+    def test_program_without_executable_is_rejected(self):
+        with self.assertRaises(ValueError):
+            program_game({"name": "Demo", "exe_candidates": []}, self.prefix)
+
+
+class TestDriveManager(_Tier2Base):
+    def test_lists_existing_drive_mappings(self):
+        drives = list_drives(self.prefix)
+        self.assertEqual({item["letter"] for item in drives}, {"C"})
+        self.assertIn("C: ->", describe_drives(drives))
+
+    def test_external_prefix_cannot_be_changed(self):
+        with self.assertRaises(EWTError):
+            propose_drive_add(dict(self.prefix, external=True), "D", str(self.root))
+
+    def test_c_drive_is_reserved_and_missing_target_is_rejected(self):
+        with self.assertRaises(EWTError):
+            propose_drive_add(self.prefix, "C", str(self.root))
+        with self.assertRaises(EWTError):
+            propose_drive_add(self.prefix, "D", str(self.root / "absent"))
+
+    def test_add_and_remove_drive_with_confirmation_and_backup(self):
+        target = self.root / "games"
+        target.mkdir()
+        proposal = propose_drive_add(self.prefix, "D", str(target))
+        self.assertIn("Drive D:", describe_drive_change(proposal))
+        apply_drive_change(proposal, confirm=lambda _: True, log=lambda _: None)
+        link = self.prefix_dir / "dosdevices" / "d:"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual({item["letter"] for item in list_drives(self.prefix)}, {"C", "D"})
+        removal = propose_drive_remove(self.prefix, "D")
+        apply_drive_change(removal, confirm=lambda _: True, log=lambda _: None)
+        self.assertFalse(link.exists())
+        backups = list((self.prefix_dir / "dosdevices").glob("d:.ewt-*.bak"))
+        self.assertTrue(backups)
+
+    def test_cancelled_drive_change_writes_nothing(self):
+        target = self.root / "games"
+        target.mkdir()
+        proposal = propose_drive_add(self.prefix, "D", str(target))
+        apply_drive_change(proposal, confirm=lambda _: False, log=lambda _: None)
+        self.assertFalse((self.prefix_dir / "dosdevices" / "d:").exists())
+
+
+class TestPrefixBackup(_Tier2Base):
+    def _archive(self, target: Path, files: bool = False) -> Path:
+        if files:
+            (self.prefix_dir / "drive_c" / "notes.txt").write_text("hello", encoding="utf-8")
+        result = export_prefix(
+            self.prefix, target, include_files=files,
+            confirm=lambda _: True, log=lambda _: None,
+        )
+        self.assertEqual(result["path"], str(target))
+        return target
+
+    def test_export_metadata_and_read_archive(self):
+        out = self.root / "backups"
+        out.mkdir()
+        target = self._archive(out / "main.tar.gz")
+        info = read_archive(target)
+        self.assertEqual(info["marker"]["prefix_id"], "main")
+        self.assertEqual(info["files"], [])
+        self.assertFalse(info["marker"]["include_files"])
+        self.assertIn("metadata only", describe_export(self.prefix, target, False))
+
+    def test_export_with_files_and_restore_moves_old_directory(self):
+        out = self.root / "backups"
+        out.mkdir()
+        target = self._archive(out / "main-files.tar.gz", files=True)
+        info = read_archive(target)
+        self.assertIn("prefix/drive_c/notes.txt", info["files"])
+        (self.prefix_dir / "drive_c" / "old.txt").write_text("old", encoding="utf-8")
+        result = restore_prefix(
+            info, self.prefix, self.store,
+            confirm=lambda _: True, log=lambda _: None,
+        )
+        self.assertTrue((self.prefix_dir / "drive_c" / "notes.txt").is_file())
+        self.assertIsNotNone(result["moved_directory"])
+        self.assertTrue(Path(result["moved_directory"]).is_dir())
+        self.assertIn("ewt-", Path(result["moved_directory"]).name)
+
+    def test_restore_refuses_external_prefix(self):
+        out = self.root / "backups"
+        out.mkdir()
+        info = read_archive(self._archive(out / "main.tar.gz"))
+        with self.assertRaises(EWTError):
+            restore_prefix(
+                info, dict(self.prefix, external=True), self.store,
+                confirm=lambda _: True, log=lambda _: None,
+            )
+
+    def test_rejects_backup_inside_repository(self):
+        repo_archive = Path(__file__).resolve().parents[1] / "ewt-test-backup.tar.gz"
+        with self.assertRaises(EWTError):
+            export_prefix(
+                self.prefix, repo_archive,
+                confirm=lambda _: True, log=lambda _: None,
+            )
+
+    def test_rejects_archive_with_traversal_member(self):
+        out = self.root / "backups"
+        out.mkdir()
+        unsafe = out / "unsafe.tar.gz"
+        with tarfile.open(unsafe, "w:gz") as archive:
+            payload = b'{"format": "elowinetool-prefix-backup", "version": 1}'
+            info = tarfile.TarInfo("ewt-backup.json")
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+            extra = b"bad"
+            member = tarfile.TarInfo("../evil.txt")
+            member.size = len(extra)
+            archive.addfile(member, io.BytesIO(extra))
+        with self.assertRaises(EWTError):
+            read_archive(unsafe)
+
+
+class TestPerformanceProfiles(_Tier2Base):
+    def _values(self, **overrides: Any) -> dict[str, Any]:
+        values = {
+            "dxvk_hud": "fps", "mangohud": True, "vkbasalt": False,
+            "fsr": True, "frame_cap": "60", "sync_mode": "fsync",
+        }
+        values.update(overrides)
+        return values
+
+    def test_normalization_rejects_bad_values(self):
+        self.assertEqual(
+            normalize_performance_profile(self._values())["sync_mode"], "fsync",
+        )
+        with self.assertRaises(EWTError):
+            normalize_performance_profile(self._values(sync_mode="magic"))
+        with self.assertRaises(EWTError):
+            normalize_performance_profile(self._values(frame_cap="fast"))
+
+    def test_profile_env_and_saving(self):
+        env = profile_env(normalize_performance_profile(self._values()))
+        self.assertEqual(env["DXVK_HUD"], "fps")
+        self.assertEqual(env["DXVK_FRAME_RATE"], "60")
+        self.assertEqual(env["WINE_FULLSCREEN_FSR"], "1")
+        self.assertEqual(env["WINEFSYNC"], "1")
+        record = save_performance_profile(self.settings, "Fast", self._values())
+        self.settings.save()
+        self.assertEqual(record["name"], "Fast")
+        self.assertIn(record["id"], self.settings.get("performance_profiles", {}))
+
+    def test_apply_profile_to_game_creates_backup(self):
+        profile = save_performance_profile(self.settings, "Fast", self._values())
+        game = make_game("Demo", runner_id="wine-test", exe="/tmp/Demo.exe")
+        game_id = self.store.add_game(game)
+        result = apply_performance_profile(
+            self.settings, profile["id"], self.store, game_id=game_id,
+            confirm=lambda _: True, log=lambda _: None,
+        )
+        self.assertEqual(result["game"], game_id)
+        updated = self.store.get_game(game_id)
+        self.assertEqual(updated["env"]["DXVK_HUD"], "fps")
+        self.assertTrue(updated["wrappers"]["mangohud"])
+        backups = list(self.root.glob("data/**/*ewt-*.bak"))
+        self.assertTrue(backups)
+
+    def test_apply_profile_globally_updates_preferences(self):
+        profile = save_performance_profile(self.settings, "Fast", self._values())
+        apply_performance_profile(
+            self.settings, profile["id"],
+            confirm=lambda _: True, log=lambda _: None,
+        )
+        self.assertEqual(self.settings.get("preferences.dxvk_hud"), "fps")
+        self.assertEqual(self.settings.get("preferences.env.DXVK_HUD"), "fps")
+
+    def test_cancelled_apply_changes_nothing(self):
+        profile = save_performance_profile(self.settings, "Fast", self._values())
+        result = apply_performance_profile(
+            self.settings, profile["id"], confirm=lambda _: False,
+        )
+        self.assertEqual(result, {})
+        self.assertEqual(self.settings.get("preferences.dxvk_hud"), "")
+
+
+class TestConfigProfiles(_Tier2Base):
+    def test_sanitize_removes_secrets_and_paths(self):
+        value = {
+            "password": "hunter2",
+            "notes": "Installed in /home/someone/.wine then C:\\Games\\Demo",
+            "nested": {"api_key": "abc", "keep": "yes"},
+        }
+        clean = sanitize(value, ((str(Path.home()), "<HOME>"),))
+        self.assertNotIn("password", clean)
+        self.assertNotIn("api_key", clean["nested"])
+        self.assertEqual(clean["nested"]["keep"], "yes")
+        self.assertNotIn("/home/someone", clean["notes"])
+
+    def test_export_and_read_profile(self):
+        profile = create_profile(self.store, self.settings)
+        self.assertEqual(profile["format"], "elowinetool-config")
+        self.assertEqual(len(profile["prefixes"]), 1)
+        out = self.root / "share"
+        out.mkdir()
+        target = out / "profile.json"
+        path = export_profile(profile, target, confirm=lambda _: True, log=lambda _: None)
+        loaded = read_profile(path)
+        self.assertEqual(loaded["format"], "elowinetool-config")
+        self.assertEqual(loaded["prefixes"][0]["name"], "Main")
+        self.assertIn("games:", import_preview(loaded, self.store))
+
+    def test_import_is_additive_and_backs_up_state(self):
+        profile = create_profile(self.store, self.settings)
+        profile["prefixes"].append({"name": "Second", "path": "/tmp/second", "arch": "win64"})
+        added = import_profile(
+            profile, self.store, self.paths,
+            confirm=lambda _: True, log=lambda _: None,
+        )
+        self.assertEqual(added["prefixes"], 2)
+        self.assertIn("main", self.store.prefixes())
+        backups = list(self.paths.data.glob("**/*ewt-*.bak"))
+        self.assertTrue(backups)
+
+    def test_export_refuses_repository_destination(self):
+        profile = create_profile(self.store, self.settings)
+        with self.assertRaises(EWTError):
+            export_profile(
+                profile, Path(__file__).resolve().parents[1] / "ewt-profile.json",
+                confirm=lambda _: True,
+            )
+
+    def test_rejects_wrong_profile_format(self):
+        bad = self.root / "bad.json"
+        bad.write_text('{"format": "other", "version": 1}', encoding="utf-8")
+        with self.assertRaises(EWTError):
+            read_profile(bad)
+
+
+class TestDependencySuggestions(_Tier2Base):
+    def test_game_metadata_suggests_verbs(self):
+        game = make_game(
+            "Demo DX9", notes="Needs DirectX 9 and Visual C++ runtime",
+        )
+        game_id = self.store.add_game(game)
+        report = suggest(self.store, self.paths, game_id=game_id)
+        targets = {item["target"] for item in report["suggestions"]}
+        self.assertIn("d3dx9", targets)
+        self.assertIn("vcrun2022", targets)
+        self.assertIn("Advisory only", describe_suggestions(report))
+
+    def test_missing_dll_is_only_a_hint(self):
+        report = suggest(self.store, self.paths, prefix_id="main")
+        targets = {item["target"] for item in report["suggestions"]}
+        self.assertIn("d3dx9", targets)
+        self.assertIn("vcrun2022", targets)
+        self.assertEqual(report["prefix_id"], "main")
+
+    def test_suggestions_are_read_only(self):
+        before = self.store.save
+        state = str(self.store.data)
+        suggest(self.store, self.paths, prefix_id="main")
+        self.assertEqual(str(self.store.data), state)
+        self.assertEqual(self.store.save, before)
+
+
+class TestTier2Cli(_Tier2Base):
+    def test_parser_accepts_all_tier2_commands(self):
+        parser = build_parser()
+        cases = [
+            (["programs", "scan", "p"], "programs", "scan"),
+            (["programs", "add", "p", "demo", "--dry-run"], "programs", "add"),
+            (["drives", "list", "p"], "drives", "list"),
+            (["drives", "add", "p", "D", "/tmp", "--dry-run"], "drives", "add"),
+            (["backup", "export", "p", "/tmp/b.tar.gz", "--files", "--dry-run"], "backup", "export"),
+            (["backup", "restore", "/tmp/b.tar.gz", "--dry-run"], "backup", "restore"),
+            (["profiles", "list"], "profiles", "list"),
+            (["profiles", "save", "Fast", "--mangohud", "--sync-mode", "fsync"], "profiles", "save"),
+            (["profiles", "apply", "fast", "--game", "g", "--yes"], "profiles", "apply"),
+            (["profiles", "export", "/tmp/p.json", "--dry-run"], "profiles", "export"),
+            (["profiles", "import", "/tmp/p.json", "--dry-run"], "profiles", "import"),
+            (["fixes", "suggest", "--prefix", "p"], "fixes", "suggest"),
+        ]
+        for argv, command, action in cases:
+            with self.subTest(argv=argv):
+                args = parser.parse_args(argv)
+                self.assertEqual(args.command, command)
+                self.assertEqual(args.action, action)
+
+    def test_cli_drives_add_dry_run_writes_nothing(self):
+        target = self.root / "games"
+        target.mkdir()
+        emitted: list[Any] = []
+        ctx = SimpleNamespace(store=self.store, emit=lambda data, _text: emitted.append(data))
+        cmd_drives(
+            SimpleNamespace(
+                action="add", id="main", letter="D", target=str(target),
+                dry_run=True,
+            ),
+            ctx,
+        )
+        self.assertFalse((self.prefix_dir / "dosdevices" / "d:").exists())
+        self.assertEqual(emitted[-1]["letter"], "D")
+
+    def test_cli_backup_export_dry_run_writes_nothing(self):
+        out = self.root / "out"
+        out.mkdir()
+        emitted: list[Any] = []
+        ctx = SimpleNamespace(store=self.store, emit=lambda data, _text: emitted.append(data))
+        cmd_backup(
+            SimpleNamespace(
+                action="export", id="main", target=str(out / "b.tar.gz"),
+                files=False, dry_run=True,
+            ),
+            ctx,
+        )
+        self.assertFalse((out / "b.tar.gz").exists())
+
+    def test_cli_programs_scan_is_read_only(self):
+        emitted: list[Any] = []
+        ctx = SimpleNamespace(store=self.store, emit=lambda data, _text: emitted.append(data))
+        cmd_programs(SimpleNamespace(action="scan", id="main"), ctx)
+        self.assertEqual(emitted[-1], [])
+
+    def test_cli_profiles_list(self):
+        save_performance_profile(self.settings, "Fast", {"sync_mode": "fsync"})
+        self.settings.save()
+        emitted: list[Any] = []
+        ctx = SimpleNamespace(
+            store=self.store, settings=self.settings, ctx=None,
+            emit=lambda data, _text: emitted.append(data),
+        )
+        cmd_profiles(SimpleNamespace(action="list"), ctx)
+        self.assertIn("fast", emitted[-1])
 
 
 class TestNewCliCommands(unittest.TestCase):

@@ -24,6 +24,22 @@ from .fixes import (
     scan_fixes_dir,
 )
 from .config_bridge import preview_changes
+from .config_profiles import (
+    create_profile,
+    export_profile,
+    import_preview,
+    import_profile,
+    read_profile,
+)
+from .dependency_suggestions import describe_suggestions, suggest
+from .drive_manager import (
+    apply_change as apply_drive_change,
+    describe_change as describe_drive_change,
+    describe_drives,
+    list_drives,
+    propose_add as propose_drive_add,
+    propose_remove as propose_drive_remove,
+)
 from .game_fields import parse_game_edits
 from .games import (
     ensure_game_prefix,
@@ -48,6 +64,19 @@ from .lutris_config import (
 from .minecraft import detect_minecraft, import_minecraft
 from .models import PREFIX_TYPES, RUNNER_TYPES, STEAM_TOOL_TYPES, Runner
 from .paths import Paths
+from .performance_profiles import (
+    SYNC_MODES,
+    apply_profile as apply_performance_profile,
+    remove_profile as remove_performance_profile,
+    save_profile as save_performance_profile,
+)
+from .prefix_backup import (
+    describe_export,
+    describe_restore,
+    export_prefix,
+    read_archive,
+    restore_prefix,
+)
 from .prefix_fields import parse_prefix_edits, prefix_config, prefix_config_values
 from .prefix_health import collect_health, describe_health
 from .prefix_run import create_shortcut, describe_run, run_exe
@@ -59,6 +88,7 @@ from .prefix_templates import (
     template_verbs,
 )
 from .prefixes import create_prefix, delete_prefix
+from .program_inventory import describe_programs, program_game, scan_programs
 from .settings import Settings
 from .steam_config import apply_options as apply_steam_options, propose_changes as propose_steam_changes
 from .store import Store
@@ -412,6 +442,171 @@ def cmd_fixes(args: argparse.Namespace, ctx: Context) -> None:
 
             subprocess.Popen(["xdg-open", path])
         ctx.emit({"path": path}, path)
+    elif action == "suggest":
+        report = suggest(ctx.store, ctx.paths, args.prefix, args.game)
+        ctx.emit(report, lambda: describe_suggestions(report))
+
+
+# -- programs / drives / backups -----------------------------------------
+def cmd_programs(args: argparse.Namespace, ctx: Context) -> None:
+    action = args.action
+    prefix = _prefix_by_id(ctx, args.id)
+    programs = scan_programs(prefix)
+    if action == "scan":
+        ctx.emit(programs, lambda: describe_programs(programs))
+        return
+    program = next((item for item in programs if item["id"] == args.program_id), None)
+    if not program:
+        raise EWTError(f"Unknown program {args.program_id!r} in this prefix")
+    if action == "add":
+        game = program_game(program, prefix, args.runner)
+        if ctx.store.resolve_game(game["id"]):
+            raise EWTError(f"A game named {game['name']!r} already exists")
+        if args.dry_run:
+            ctx.emit(game, f"Would add game: {game['name']} ({game['exe']})")
+            return
+        if not confirm_changes(args, f"Add game {game['name']} using {game['exe']}?"):
+            return
+        game_id = ctx.store.add_game(game)
+        ctx.emit(dict(game, id=game_id), f"Added game {game['name']}")
+        return
+    if action == "shortcut":
+        runner = next((r for r in ctx.runners if r.id == (args.runner or prefix.get("runner_id"))), None)
+        from .prefix_run import create_shortcut
+
+        candidates = program.get("exe_candidates") or []
+        if not candidates:
+            raise EWTError("Program has no executable to shortcut")
+        if args.dry_run:
+            ctx.emit({"exe": candidates[0]}, f"Would create shortcut for {program['name']}")
+            return
+        if not confirm_changes(args, f"Create shortcut for {program['name']}?"):
+            return
+        path = create_shortcut(
+            program["name"], candidates[0], "", prefix,
+            runner.id if runner else None, ctx.paths,
+        )
+        ctx.emit({"path": str(path)}, f"Created shortcut: {path}")
+
+
+def cmd_drives(args: argparse.Namespace, ctx: Context) -> None:
+    action = args.action
+    prefix = _prefix_by_id(ctx, args.id)
+    if action == "list":
+        drives = list_drives(prefix)
+        ctx.emit(drives, lambda: describe_drives(drives))
+        return
+    proposal = (
+        propose_drive_add(prefix, args.letter, args.target)
+        if action == "add" else propose_drive_remove(prefix, args.letter)
+    )
+    if args.dry_run:
+        preview = describe_drive_change(proposal)
+        ctx.emit(proposal, preview)
+        return
+    if not confirm_changes(args, describe_drive_change(proposal)):
+        return
+    result = apply_drive_change(proposal)
+    ctx.emit(result, f"Updated drive {proposal['letter']}: mapping")
+
+
+def cmd_backup(args: argparse.Namespace, ctx: Context) -> None:
+    action = args.action
+    if action == "export":
+        prefix = _prefix_by_id(ctx, args.id)
+        target = Path(args.target)
+        if args.dry_run:
+            preview = describe_export(prefix, target, args.files)
+            ctx.emit({"target": str(target), "include_files": args.files}, preview)
+            return
+        if not confirm_changes(args, describe_export(prefix, target, args.files)):
+            return
+        result = export_prefix(prefix, target, include_files=args.files)
+        ctx.emit(result, f"Exported prefix backup to {result['path']}")
+        return
+    info = read_archive(Path(args.archive))
+    target = _prefix_by_id(ctx, args.prefix) if args.prefix else None
+    if not target:
+        target = ctx.store.get_prefix(str(info["marker"].get("prefix_id") or ""))
+    if not target:
+        raise EWTError("Backup targets an unknown prefix; pass --prefix")
+    if args.dry_run:
+        preview = describe_restore(info, target)
+        ctx.emit({"prefix": target["id"], "files": len(info["files"])}, preview)
+        return
+    if not confirm_changes(args, describe_restore(info, target)):
+        return
+    result = restore_prefix(info, target, ctx.store)
+    ctx.emit(result, f"Restored prefix {target['name']} from {Path(args.archive).name}")
+
+
+def cmd_profiles(args: argparse.Namespace, ctx: Context) -> None:
+    action = args.action
+    if action == "list":
+        ctx.emit(
+            ctx.settings.get("performance_profiles", {}),
+            lambda: "\n".join(
+                f"{key}: {value.get('name')}" for key, value in
+                ctx.settings.get("performance_profiles", {}).items()
+            ),
+        )
+        return
+    if action == "save":
+        values = {
+            "dxvk_hud": args.dxvk_hud or "", "mangohud": args.mangohud,
+            "vkbasalt": args.vkbasalt, "fsr": args.fsr,
+            "frame_cap": args.frame_cap or "", "sync_mode": args.sync_mode,
+        }
+        record = save_performance_profile(ctx.settings, args.name, values)
+        ctx.settings.save()
+        ctx.emit(record, f"Saved performance profile {record['name']}")
+        return
+    if action == "remove":
+        remove_performance_profile(ctx.settings, args.id)
+        ctx.settings.save()
+        ctx.emit({"removed": args.id}, f"Removed performance profile {args.id}")
+        return
+    if action == "apply":
+        def confirm(preview: str) -> bool:
+            return confirm_changes(args, preview)
+
+        result = apply_performance_profile(
+            ctx.settings, args.id, ctx.store, args.game, args.prefix,
+            confirm=confirm,
+        )
+        ctx.emit(result, f"Applied performance profile {args.id}")
+        return
+    if action == "dry-run":
+        profile = ctx.settings.get("performance_profiles", {}).get(args.id)
+        if not profile:
+            raise EWTError(f"Unknown performance profile {args.id!r}")
+        game = _game_by_id(ctx, args.game) if args.game else None
+        prefix = _prefix_by_id(ctx, args.prefix) if args.prefix else None
+        from .performance_profiles import describe_apply
+
+        preview = describe_apply(profile, args.game or args.prefix or "global", game, prefix)
+        ctx.emit({"preview": preview}, preview)
+        return
+    if action == "export":
+        if args.dry_run:
+            ctx.emit({"target": args.target}, f"Would export config profile to {args.target}")
+            return
+        if not confirm_changes(args, f"Export portable config profile to {args.target}?"):
+            return
+        profile = create_profile(ctx.store, ctx.settings)
+        result = export_profile(profile, Path(args.target), source_prefix=Path(ctx.settings.get("prefixes_dir")))
+        ctx.emit({"path": str(result)}, f"Exported config profile to {result}")
+        return
+    if action == "import":
+        profile = read_profile(Path(args.source))
+        if args.dry_run:
+            preview = import_preview(profile, ctx.store)
+            ctx.emit({"preview": preview}, preview)
+            return
+        if not confirm_changes(args, import_preview(profile, ctx.store)):
+            return
+        result = import_profile(profile, ctx.store, ctx.paths)
+        ctx.emit(result, f"Imported config profile from {args.source}")
 
 
 # -- games ---------------------------------------------------------------
@@ -944,6 +1139,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_short = prefixes_sub.add_parser("shortcut", help="create a desktop shortcut for an EXE in a prefix")
     p_short.add_argument("id"); p_short.add_argument("exe"); p_short.add_argument("--name"); p_short.add_argument("--args"); p_short.add_argument("--runner")
 
+    programs = sub.add_parser("programs", help="discover installed Windows programs in a prefix")
+    programs_sub = programs.add_subparsers(dest="action", required=True)
+    p_scan = programs_sub.add_parser("scan"); p_scan.add_argument("id")
+    for action in ("add", "shortcut"):
+        p = programs_sub.add_parser(action); p.add_argument("id"); p.add_argument("program_id")
+        p.add_argument("--runner"); p.add_argument("--dry-run", action="store_true")
+        p.add_argument("--yes", action="store_true", help="confirm the previewed change")
+
+    drives = sub.add_parser("drives", help="view and manage Wine drive mappings")
+    drives_sub = drives.add_subparsers(dest="action", required=True)
+    p_drives = drives_sub.add_parser("list"); p_drives.add_argument("id")
+    p_drive_add = drives_sub.add_parser("add"); p_drive_add.add_argument("id"); p_drive_add.add_argument("letter"); p_drive_add.add_argument("target")
+    p_drive_remove = drives_sub.add_parser("remove"); p_drive_remove.add_argument("id"); p_drive_remove.add_argument("letter")
+    for p in (p_drive_add, p_drive_remove):
+        p.add_argument("--dry-run", action="store_true"); p.add_argument("--yes", action="store_true", help="confirm the previewed change")
+
+    backup = sub.add_parser("backup", help="export and restore prefix backups")
+    backup_sub = backup.add_subparsers(dest="action", required=True)
+    p_export = backup_sub.add_parser("export"); p_export.add_argument("id"); p_export.add_argument("target"); p_export.add_argument("--files", action="store_true", help="include prefix files, not just metadata")
+    p_restore = backup_sub.add_parser("restore"); p_restore.add_argument("archive"); p_restore.add_argument("--prefix")
+    for p in (p_export, p_restore):
+        p.add_argument("--dry-run", action="store_true"); p.add_argument("--yes", action="store_true", help="confirm the previewed change")
+
+    profiles = sub.add_parser("profiles", help="performance presets and portable config profiles")
+    profiles_sub = profiles.add_subparsers(dest="action", required=True)
+    profiles_sub.add_parser("list")
+    p_save = profiles_sub.add_parser("save"); p_save.add_argument("name"); p_save.add_argument("--dxvk-hud"); p_save.add_argument("--mangohud", action="store_true"); p_save.add_argument("--vkbasalt", action="store_true"); p_save.add_argument("--fsr", action="store_true"); p_save.add_argument("--frame-cap"); p_save.add_argument("--sync-mode", default="auto", choices=SYNC_MODES)
+    p_remove = profiles_sub.add_parser("remove"); p_remove.add_argument("id")
+    for action, needs_id in (("apply", True), ("dry-run", True)):
+        p = profiles_sub.add_parser(action)
+        if needs_id:
+            p.add_argument("id")
+        p.add_argument("--game"); p.add_argument("--prefix")
+    p_apply = profiles_sub.choices["apply"]
+    p_apply.add_argument("--yes", action="store_true", help="confirm the previewed change")
+    p_export_profile = profiles_sub.add_parser("export"); p_export_profile.add_argument("target")
+    p_import_profile = profiles_sub.add_parser("import"); p_import_profile.add_argument("source")
+    for p in (p_export_profile, p_import_profile):
+        p.add_argument("--dry-run", action="store_true"); p.add_argument("--yes", action="store_true", help="confirm the previewed change")
+
     fixes = sub.add_parser("fixes", help="manage fix recipes")
     fixes_sub = fixes.add_subparsers(dest="action", required=True)
     f_scan = fixes_sub.add_parser("scan"); f_scan.add_argument("--force", action="store_true", help="rebuild curated recipes and reset their review state")
@@ -956,6 +1191,8 @@ def build_parser() -> argparse.ArgumentParser:
     f_revert = fixes_sub.add_parser("revert"); f_revert.add_argument("index", type=int, nargs="?")
     fixes_sub.add_parser("applied")
     fixes_sub.add_parser("source")
+    p_suggest = fixes_sub.add_parser("suggest", help="read-only dependency and fix suggestions")
+    p_suggest.add_argument("--prefix"); p_suggest.add_argument("--game")
 
     games = sub.add_parser("games", help="manage and launch games")
     games_sub = games.add_subparsers(dest="action", required=True)
@@ -1037,6 +1274,10 @@ HANDLERS: dict[str, Callable[[argparse.Namespace, Context], None]] = {
     "runners": cmd_runners,
     "prefixes": cmd_prefixes,
     "fixes": cmd_fixes,
+    "programs": cmd_programs,
+    "drives": cmd_drives,
+    "backup": cmd_backup,
+    "profiles": cmd_profiles,
     "games": cmd_games,
     "launchers": cmd_launchers,
     "verbs": cmd_verbs,

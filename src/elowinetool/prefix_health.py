@@ -50,7 +50,7 @@ def human_size(size: int) -> str:
     return f"{value:.1f} TiB"  # pragma: no cover - loop always returns
 
 
-def _dir_size(path: Path) -> tuple[int, int]:
+def dir_size(path: Path) -> tuple[int, int]:
     """Return (total bytes, file count), tolerating unreadable entries."""
     total = 0
     count = 0
@@ -137,7 +137,7 @@ def collect_health(
             (f"Externally owned; EloWineTool will not modify it: {root}" if owned
              else f"Present: {root}"),
         ))
-        size, count = _dir_size(root)
+        size, count = dir_size(root)
         checks.append(HealthCheck(
             "disk", "Disk usage", INFO,
             f"{human_size(size)} across {count} file(s)",

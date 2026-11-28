@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from .paths import Paths
@@ -49,10 +50,10 @@ class Settings:
 
     @staticmethod
     def _merge(defaults: dict[str, Any], stored: dict[str, Any]) -> dict[str, Any]:
-        result = dict(defaults)
+        result = deepcopy(defaults)
         for key, value in stored.items():
             if key not in result:
-                result[key] = value
+                result[key] = deepcopy(value)
                 continue
             default = result[key]
             if isinstance(default, dict) and isinstance(value, dict):

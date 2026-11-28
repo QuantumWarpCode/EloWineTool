@@ -11,7 +11,23 @@ from . import __version__
 from .catalog import filter_runners
 from .cli import Context, create_desktop_entry
 from .config_bridge import apply_changes, preview_changes
+from .config_profiles import (
+    create_profile,
+    export_profile,
+    import_preview,
+    import_profile,
+    profile_preview,
+    read_profile,
+)
 from .covers import COVER_SIZE, cover_path, ensure_covers
+from .dependency_suggestions import describe_suggestions, suggest
+from .drive_manager import (
+    apply_change as apply_drive_change,
+    describe_change as describe_drive_change,
+    list_drives,
+    propose_add as propose_drive_add,
+    propose_remove as propose_drive_remove,
+)
 from .fixes import apply_fix, load_recipes, open_recipe_in_editor, revert_fix, scan_fixes_dir
 from .game_fields import build_game_changes, game_config_values, parse_bool
 from .games import ensure_game_prefix, import_apks, import_roms, import_steam, make_game, scan_for_games
@@ -26,6 +42,21 @@ from .lutris_config import (
 )
 from .minecraft import import_minecraft
 from .models import PREFIX_TYPES, Runner
+from .performance_profiles import (
+    SYNC_MODES,
+    apply_profile as apply_performance_profile,
+    describe_apply as describe_performance_profile,
+    normalize_profile,
+    remove_profile as remove_performance_profile,
+    save_profile as save_performance_profile,
+)
+from .prefix_backup import (
+    describe_export,
+    describe_restore,
+    export_prefix,
+    read_archive,
+    restore_prefix,
+)
 from .prefix_fields import PREFIX_CONFIG_CHOICES, build_prefix_changes, prefix_config_values
 from .prefix_health import collect_health
 from .prefix_run import create_shortcut, describe_run, run_exe
@@ -37,6 +68,7 @@ from .prefix_templates import (
     template_verbs,
 )
 from .prefixes import create_prefix, delete_prefix
+from .program_inventory import program_game, scan_programs
 from .steam_config import (
     apply_options as apply_steam_options,
     propose_changes as propose_steam_changes,
@@ -53,58 +85,11 @@ from .utils import (
 from .winetricks import apply_verbs, describe_apply, list_verbs, normalize_verbs, save_verb_set
 
 
-# GUI slots reserved for the local PLAN.md roadmap. Each panel is visible but
+# GUI slots reserved for the local PLAN.md roadmap. Each slot is visible but
 # inert: it documents where a planned feature will live without claiming the
-# feature already exists. Keys are used by the tab builders and by tests.
+# feature already exists. All Tier 2 slots are implemented; only the Tier 3
+# controller handoff remains reserved. Keys are used by tests.
 PLANNED_GUI_SLOTS: dict[str, dict[str, str]] = {
-    "programs": {
-        "plan": "Tier 2 item 8",
-        "title": "Installed-programs inventory",
-        "description": (
-            "List programs detected in drive_c and registry uninstall keys, with "
-            "actions to create a game entry or shortcut."
-        ),
-    },
-    "drives": {
-        "plan": "Tier 2 item 9",
-        "title": "Drive-letter mapping manager",
-        "description": (
-            "View and manage mapped drives inside a prefix, with clear warnings "
-            "for external or Lutris-owned prefixes."
-        ),
-    },
-    "backup": {
-        "plan": "Tier 2 item 7",
-        "title": "Prefix backup and restore profiles",
-        "description": (
-            "Export prefix metadata and optionally archive the prefix directory "
-            "to a user-chosen location. Backups never go into the repository."
-        ),
-    },
-    "suggestions": {
-        "plan": "Tier 2 item 10",
-        "title": "Dependency and fix suggestions",
-        "description": (
-            "Suggest curated fixes or winetricks verbs from game/prefix metadata. "
-            "The user still chooses and confirms every install."
-        ),
-    },
-    "profiles": {
-        "plan": "Tier 2 item 11",
-        "title": "Performance profiles",
-        "description": (
-            "Save presets for DXVK HUD, MangoHud, vkBasalt, FSR, frame cap and "
-            "sync mode, layered on top of the existing wrapper system."
-        ),
-    },
-    "portability": {
-        "plan": "Tier 2 item 12",
-        "title": "Game/prefix config export and import",
-        "description": (
-            "Share settings as JSON profiles without including personal paths, "
-            "secrets or bundled binaries."
-        ),
-    },
     "controller": {
         "plan": "Tier 3 item 14",
         "title": "Controller profile handoff",
@@ -299,6 +284,24 @@ class App:
         text = entry.get_text().strip()
         dialog.destroy()
         return text if result == Gtk.ResponseType.OK and text else None
+
+    def _ask_file(self, title: str, save: bool = False) -> Path | None:
+        """Ask for a file path outside the app's own data directory."""
+        Gtk = self.Gtk
+        action = Gtk.FileChooserAction.SAVE if save else Gtk.FileChooserAction.OPEN
+        label = Gtk.STOCK_SAVE if save else Gtk.STOCK_OPEN
+        dialog = Gtk.FileChooserDialog(
+            title=title, transient_for=self.window, action=action,
+        )
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            label, Gtk.ResponseType.OK,
+        )
+        dialog.set_do_overwrite_confirmation(True)
+        result = dialog.run()
+        filename = dialog.get_filename()
+        dialog.destroy()
+        return Path(filename) if result == Gtk.ResponseType.OK and filename else None
 
     @staticmethod
     def _buffer_text(view: Any) -> str:
@@ -1032,9 +1035,8 @@ class App:
         page.pack_start(toolbar, False, False, 0)
         page.pack_start(scrolled, True, True, 0)
 
-        # Reserve stable homes for the rest of the prefix roadmap. These
-        # sub-tabs are visible now so the features can land without another
-        # layout change, but their controls stay inert until implemented.
+        # The prefix roadmap now has live tools for programs, drives and
+        # backups; only the Tier 3 controller slot remains reserved.
         self.prefix_tools = Gtk.Notebook()
         self.prefix_tools.append_page(page, Gtk.Label(label="Prefixes"))
         self.prefix_tools.append_page(
@@ -1044,27 +1046,13 @@ class App:
             self._build_prefix_health_panel(), Gtk.Label(label="Health"),
         )
         self.prefix_tools.append_page(
-            self._planned_panel(
-                "programs",
-                [
-                    ("Scan programs", "programs"),
-                    ("Add as game", "programs"),
-                    ("Create shortcut", "programs"),
-                ],
-            ),
-            Gtk.Label(label="Programs"),
+            self._build_prefix_programs_panel(), Gtk.Label(label="Programs"),
         )
         self.prefix_tools.append_page(
-            self._planned_panel(
-                "drives", [("Add drive", "drives"), ("Remove drive", "drives")],
-            ),
-            Gtk.Label(label="Drives"),
+            self._build_prefix_drives_panel(), Gtk.Label(label="Drives"),
         )
         self.prefix_tools.append_page(
-            self._planned_panel(
-                "backup", [("Export prefix", "backup"), ("Restore prefix", "backup")],
-            ),
-            Gtk.Label(label="Backup"),
+            self._build_prefix_backup_panel(), Gtk.Label(label="Backup"),
         )
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         outer.pack_start(self.prefix_tools, True, True, 0)
@@ -1328,6 +1316,306 @@ class App:
                 check["status"].upper(), check["label"], check["detail"],
             ])
         self.log(f"Health report ready for {report['prefix_name']}")
+
+    # -- installed programs ---------------------------------------------
+    def _build_prefix_programs_panel(self) -> Any:
+        Gtk = self.Gtk
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+        heading = Gtk.Label(label="<b>Installed programs</b>", xalign=0.0)
+        heading.set_use_markup(True)
+        box.pack_start(heading, False, False, 0)
+        box.pack_start(
+            Gtk.Label(
+                label="Reads registry uninstall keys and Program Files folders inside "
+                "the selected prefix. Scanning never changes the prefix.",
+                xalign=0.0,
+            ),
+            False, False, 0,
+        )
+        self.programs_status = Gtk.Label(label="Select a prefix, then scan", xalign=0.0)
+        box.pack_start(self.programs_status, False, False, 0)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, handler in (
+            ("Scan programs", self.on_prefix_programs_scan),
+            ("Add as game", self.on_prefix_program_add),
+            ("Create shortcut", self.on_prefix_program_shortcut),
+        ):
+            toolbar.pack_start(self.button(label, handler), False, False, 0)
+        box.pack_start(toolbar, False, False, 0)
+        self.program_store, view = self.make_tree(
+            ["ID", "Name", "Version", "Source", "Location"], [str] * 5,
+        )
+        self.program_view = view
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(view)
+        scrolled.set_min_content_height(240)
+        box.pack_start(scrolled, True, True, 0)
+        return box
+
+    def _program_selection(self) -> dict[str, Any] | None:
+        row = self.selected(self.program_view)
+        if not row or not row[0]:
+            return None
+        return next(
+            (item for item in getattr(self, "program_records", []) if item["id"] == row[0]),
+            None,
+        )
+
+    def on_prefix_programs_scan(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
+            self.show_error("Select a prefix on the Prefixes page first")
+            return
+        self.programs_status.set_text(f"Scanning {prefix['name']} ...")
+
+        def task() -> Any:
+            return scan_programs(prefix)
+
+        self.async_task(task, done=self._show_programs)
+
+    def _show_programs(self, programs: Any) -> None:
+        if programs is None:
+            self.programs_status.set_text("Program scan failed; see the log")
+            return
+        self.program_records = programs
+        self.program_store.clear()
+        for item in programs:
+            self.program_store.append([
+                item["id"], item["name"], item.get("version", ""),
+                item["source"], item.get("location", ""),
+            ])
+        self.programs_status.set_text(f"{len(programs)} program(s) detected")
+        self.log("Program inventory scan complete")
+
+    def on_prefix_program_add(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        program = self._program_selection()
+        if not prefix or not program:
+            self.show_error("Scan programs and select a program first")
+            return
+        try:
+            game = program_game(program, prefix)
+            if self.ctx.store.resolve_game(game["id"]):
+                self.show_error(f"A game named {game['name']} already exists")
+                return
+            preview = (
+                f"Add game {game['name']}\n  runner: {game.get('runner_id') or '-'}\n"
+                f"  prefix: {game.get('prefix_id') or '-'}\n  exe: {game['exe']}"
+            )
+            if not self.confirm_changes(preview):
+                return
+            game_id = self.ctx.store.add_game(game)
+        except (ValueError, EWTError) as exc:
+            self.show_error(str(exc))
+            return
+        self.refresh_games()
+        self.log(f"Added game {game['name']} ({game_id}) from the program inventory")
+
+    def on_prefix_program_shortcut(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        program = self._program_selection()
+        if not prefix or not program:
+            self.show_error("Scan programs and select a program first")
+            return
+        candidates = program.get("exe_candidates") or []
+        if not candidates:
+            self.show_error("This program has no executable candidate")
+            return
+        runner_id = prefix.get("runner_id")
+        runner = next((item for item in self.ctx.runners if item.id == runner_id), None)
+        preview = f"Create desktop shortcut for {program['name']}\n  exe: {candidates[0]}"
+        if not self.confirm_changes(preview):
+            return
+        try:
+            path = create_shortcut(
+                program["name"], candidates[0], "", prefix,
+                runner.id if runner else None, self.ctx.paths,
+            )
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self.log(f"Created shortcut: {path}")
+
+    # -- drive mappings --------------------------------------------------
+    def _build_prefix_drives_panel(self) -> Any:
+        Gtk = self.Gtk
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+        heading = Gtk.Label(label="<b>Drive mappings</b>", xalign=0.0)
+        heading.set_use_markup(True)
+        box.pack_start(heading, False, False, 0)
+        box.pack_start(
+            Gtk.Label(
+                label="Inspect dosdevices symlinks. C: is reserved; external prefixes "
+                "cannot be changed here.",
+                xalign=0.0,
+            ),
+            False, False, 0,
+        )
+        self.drives_status = Gtk.Label(label="Select a prefix, then refresh", xalign=0.0)
+        box.pack_start(self.drives_status, False, False, 0)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, handler in (
+            ("Refresh", self.on_prefix_drives_refresh),
+            ("Add drive", self.on_prefix_drive_add),
+            ("Remove drive", self.on_prefix_drive_remove),
+        ):
+            toolbar.pack_start(self.button(label, handler), False, False, 0)
+        box.pack_start(toolbar, False, False, 0)
+        self.drive_store, view = self.make_tree(
+            ["Drive", "Target", "Status", "Resolved"], [str] * 4,
+        )
+        self.drive_view = view
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(view)
+        scrolled.set_min_content_height(220)
+        box.pack_start(scrolled, True, True, 0)
+        return box
+
+    def _refresh_drive_rows(self, prefix: dict[str, Any] | None = None) -> None:
+        prefix = prefix or self._selected_prefix()
+        if not prefix:
+            self.drives_status.set_text("Select a prefix on the Prefixes page first")
+            return
+        try:
+            drives = list_drives(prefix)
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self.drive_store.clear()
+        for drive in drives:
+            self.drive_store.append([
+                f"{drive['letter']}:", drive["target"] or "-",
+                "missing" if not drive["exists"] else "ok",
+                drive["resolved"] or "-",
+            ])
+        self.drives_status.set_text(f"{prefix['name']}: {len(drives)} mapping(s)")
+
+    def on_prefix_drives_refresh(self, _widget: Any = None) -> None:
+        self._refresh_drive_rows()
+
+    def on_prefix_drive_add(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
+            self.show_error("Select a prefix on the Prefixes page first")
+            return
+        letter = self._ask_text("Add drive", "Drive letter (D-Z):")
+        if letter is None:
+            return
+        target = self._ask_file(f"Choose the target for {letter.upper()}:")
+        if target is None:
+            return
+        try:
+            proposal = propose_drive_add(prefix, letter, str(target))
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        if not self.confirm_changes(describe_drive_change(proposal)):
+            return
+        try:
+            apply_drive_change(proposal, log=self.log)
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self._refresh_drive_rows(prefix)
+
+    def on_prefix_drive_remove(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        row = self.selected(self.drive_view)
+        if not prefix or not row or not row[0]:
+            self.show_error("Select a drive mapping to remove")
+            return
+        try:
+            proposal = propose_drive_remove(prefix, str(row[0]).rstrip(":"))
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        if not self.confirm_changes(describe_drive_change(proposal)):
+            return
+        try:
+            apply_drive_change(proposal, log=self.log)
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self._refresh_drive_rows(prefix)
+
+    # -- prefix backups --------------------------------------------------
+    def _build_prefix_backup_panel(self) -> Any:
+        Gtk = self.Gtk
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+        heading = Gtk.Label(label="<b>Prefix backup and restore</b>", xalign=0.0)
+        heading.set_use_markup(True)
+        box.pack_start(heading, False, False, 0)
+        box.pack_start(
+            Gtk.Label(
+                label="Backups go to a location you choose outside the repository. "
+                "Restores only target EloWineTool-managed prefixes.",
+                xalign=0.0,
+            ),
+            False, False, 0,
+        )
+        self.backup_status = Gtk.Label(label="Select a prefix for export, or an archive for restore", xalign=0.0)
+        box.pack_start(self.backup_status, False, False, 0)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        for label, handler in (
+            ("Export metadata", self.on_prefix_backup_metadata),
+            ("Export with files", self.on_prefix_backup_files),
+            ("Restore archive", self.on_prefix_restore),
+        ):
+            toolbar.pack_start(self.button(label, handler), False, False, 0)
+        box.pack_start(toolbar, False, False, 0)
+        return box
+
+    def _export_prefix_backup(self, include_files: bool) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
+            self.show_error("Select a prefix on the Prefixes page first")
+            return
+        target = self._ask_file("Choose the backup archive path", save=True)
+        if target is None:
+            return
+        if target.suffix.lower() not in {".gz", ".tar"}:
+            target = target.with_name(target.name + ".tar.gz")
+        try:
+            preview = describe_export(prefix, target, include_files)
+            if not self.confirm_changes(preview):
+                return
+            result = export_prefix(
+                prefix, target, include_files=include_files, log=self.log,
+            )
+            self.backup_status.set_text(f"Backed up to {result['path']}")
+        except EWTError as exc:
+            self.show_error(str(exc))
+
+    def on_prefix_backup_metadata(self, _widget: Any = None) -> None:
+        self._export_prefix_backup(False)
+
+    def on_prefix_backup_files(self, _widget: Any = None) -> None:
+        self._export_prefix_backup(True)
+
+    def on_prefix_restore(self, _widget: Any = None) -> None:
+        archive = self._ask_file("Choose a prefix backup archive")
+        if archive is None:
+            return
+        try:
+            info = read_archive(archive)
+            target = self.ctx.store.get_prefix(str(info["marker"].get("prefix_id") or ""))
+            if not target:
+                needle = self._ask_text("Restore target", "Target prefix ID:")
+                if needle is None:
+                    return
+                target = self.ctx.store.get_prefix(needle)
+            if not target:
+                raise EWTError("Unknown restore target prefix")
+            if not self.confirm_changes(describe_restore(info, target)):
+                return
+            result = restore_prefix(info, target, self.ctx.store, log=self.log)
+            self.backup_status.set_text(f"Restored {result['prefix']['name']}")
+            self.refresh_prefixes()
+        except EWTError as exc:
+            self.show_error(str(exc))
 
     def _prefix_run_dialog(self, title: str, shortcut: bool) -> tuple[Any, str, str, str, str] | None:
         Gtk = self.Gtk
@@ -1771,22 +2059,199 @@ class App:
         self.config_tools.append_page(lutris_page, Gtk.Label(label="Lutris"))
         self.config_tools.append_page(launcher_page, Gtk.Label(label="Launchers"))
         self.config_tools.append_page(
-            self._planned_panel(
-                "profiles",
-                [
-                    ("Save preset", "profiles"), ("Apply preset", "profiles"),
-                    ("Export config", "portability"), ("Import config", "portability"),
-                ],
-            ),
-            Gtk.Label(label="Profiles"),
+            self._build_config_profiles_panel(), Gtk.Label(label="Profiles"),
         )
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         outer.pack_start(self.config_tools, True, True, 0)
         self.notebook.append_page(outer, Gtk.Label(label="Config"))
 
+    def _build_config_profiles_panel(self) -> Any:
+        Gtk = self.Gtk
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+        heading = Gtk.Label(label="<b>Performance profiles</b>", xalign=0.0)
+        heading.set_use_markup(True)
+        box.pack_start(heading, False, False, 0)
+        box.pack_start(
+            Gtk.Label(
+                label="Presets use the existing wrapper and environment fields. "
+                "Applying a preset shows a preview and creates a backup first.",
+                xalign=0.0,
+            ),
+            False, False, 0,
+        )
+        form = Gtk.Grid(column_spacing=6, row_spacing=6)
+        self.profile_name_entry = Gtk.Entry()
+        self.profile_name_entry.set_placeholder_text("Profile name")
+        self.profile_hud_entry = Gtk.Entry()
+        self.profile_hud_entry.set_placeholder_text("DXVK HUD (e.g. fps,devinfo)")
+        self.profile_cap_entry = Gtk.Entry()
+        self.profile_cap_entry.set_placeholder_text("Frame cap")
+        self.profile_mangohud = Gtk.CheckButton(label="MangoHud")
+        self.profile_vkbasalt = Gtk.CheckButton(label="vkBasalt")
+        self.profile_fsr = Gtk.CheckButton(label="Wine FSR")
+        self.profile_sync = self.choice_combo(
+            [(mode, mode) for mode in SYNC_MODES], "auto",
+        )
+        row = 0
+        for label, widget in (
+            ("Name", self.profile_name_entry),
+            ("DXVK HUD", self.profile_hud_entry),
+            ("Frame cap", self.profile_cap_entry),
+            ("Sync", self.profile_sync),
+        ):
+            form.attach(Gtk.Label(label=label, xalign=1.0), 0, row, 1, 1)
+            form.attach(widget, 1, row, 1, 1)
+            row += 1
+        form.attach(self.profile_mangohud, 1, row, 1, 1)
+        form.attach(self.profile_vkbasalt, 2, row, 1, 1)
+        form.attach(self.profile_fsr, 3, row, 1, 1)
+        box.pack_start(form, False, False, 0)
+        form_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        form_toolbar.pack_start(self.button("Save preset", self.on_profile_save), False, False, 0)
+        box.pack_start(form_toolbar, False, False, 0)
+        self.profile_store, view = self.make_tree(
+            ["ID", "Name", "Sync", "Features"], [str] * 4,
+        )
+        self.profile_view = view
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(view)
+        scrolled.set_min_content_height(180)
+        box.pack_start(scrolled, True, True, 0)
+        self.profile_status = Gtk.Label(label="", xalign=0.0)
+        box.pack_start(self.profile_status, False, False, 0)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, handler in (
+            ("Preview", self.on_profile_preview),
+            ("Apply to game", self.on_profile_apply_game),
+            ("Apply to prefix", self.on_profile_apply_prefix),
+            ("Apply globally", self.on_profile_apply_global),
+            ("Remove", self.on_profile_remove),
+        ):
+            toolbar.pack_start(self.button(label, handler), False, False, 0)
+        box.pack_start(toolbar, False, False, 0)
+        return box
+
+    def _profile_id(self) -> str | None:
+        row = self.selected(self.profile_view)
+        return str(row[0]) if row and row[0] else None
+
+    def _profile_form_values(self) -> dict[str, Any]:
+        values = {
+            "dxvk_hud": self.profile_hud_entry.get_text(),
+            "frame_cap": self.profile_cap_entry.get_text(),
+            "mangohud": self.profile_mangohud.get_active(),
+            "vkbasalt": self.profile_vkbasalt.get_active(),
+            "fsr": self.profile_fsr.get_active(),
+            "sync_mode": self.profile_sync.get_active_id() or "auto",
+        }
+        return normalize_profile(values)
+
+    def refresh_profiles(self) -> None:
+        self.profile_store.clear()
+        for key, profile in self.ctx.settings.get("performance_profiles", {}).items():
+            features = ", ".join(
+                name for name, enabled in (
+                    ("MangoHud", profile.get("mangohud")),
+                    ("vkBasalt", profile.get("vkbasalt")),
+                    ("FSR", profile.get("fsr")),
+                ) if enabled
+            ) or "-"
+            self.profile_store.append([
+                key, str(profile.get("name", key)),
+                str(profile.get("sync_mode", "auto")), features,
+            ])
+
+    def on_profile_save(self, _widget: Any = None) -> None:
+        name = self.profile_name_entry.get_text().strip()
+        if not name:
+            self.show_error("Enter a profile name")
+            return
+        try:
+            record = save_performance_profile(
+                self.ctx.settings, name, self._profile_form_values(),
+            )
+            self.ctx.settings.save()
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self.refresh_profiles()
+        self.profile_status.set_text(f"Saved {record['name']}")
+
+    def _apply_profile(self, game_id: str | None, prefix_id: str | None) -> None:
+        profile_id = self._profile_id()
+        if not profile_id:
+            self.show_error("Select a performance profile first")
+            return
+        try:
+            result = apply_performance_profile(
+                self.ctx.settings, profile_id, self.ctx.store,
+                game_id, prefix_id, confirm=self.confirm_changes, log=self.log,
+            )
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        if result:
+            self.refresh_games()
+            self.refresh_prefixes()
+            self.profile_status.set_text(f"Applied {profile_id}")
+
+    def on_profile_preview(self, _widget: Any = None) -> None:
+        profile_id = self._profile_id()
+        profiles = self.ctx.settings.get("performance_profiles", {})
+        profile = profiles.get(profile_id) if profile_id else None
+        if not profile:
+            self.show_error("Select a performance profile first")
+            return
+        game = None
+        prefix = None
+        row = self.selected(self.games_view)
+        if row and row[0]:
+            game = self.ctx.store.get_game(str(row[0]))
+        else:
+            prefix = self._selected_prefix()
+        self.show_info(describe_performance_profile(
+            profile, (game or prefix or {}).get("name", "global preferences"),
+            game, prefix,
+        ))
+
+    def on_profile_apply_game(self, _widget: Any = None) -> None:
+        row = self.selected(self.games_view)
+        if not row or not row[0]:
+            self.show_error("Select a game on the Games page first")
+            return
+        self._apply_profile(str(row[0]), None)
+
+    def on_profile_apply_prefix(self, _widget: Any = None) -> None:
+        prefix = self._selected_prefix()
+        if not prefix:
+            self.show_error("Select a prefix on the Prefixes page first")
+            return
+        self._apply_profile(None, prefix["id"])
+
+    def on_profile_apply_global(self, _widget: Any = None) -> None:
+        self._apply_profile(None, None)
+
+    def on_profile_remove(self, _widget: Any = None) -> None:
+        profile_id = self._profile_id()
+        if not profile_id:
+            self.show_error("Select a performance profile first")
+            return
+        if not self.confirm_action("Remove profile", f"Remove performance profile {profile_id}?"):
+            return
+        try:
+            remove_performance_profile(self.ctx.settings, profile_id)
+            self.ctx.settings.save()
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self.refresh_profiles()
+        self.profile_status.set_text(f"Removed {profile_id}")
+
     def refresh_config(self) -> None:
         self.refresh_lutris_configs()
         self.refresh_launcher_configs()
+        self.refresh_profiles()
 
     def refresh_lutris_configs(self) -> None:
         self.lutris_config_entries = lutris_configs()
@@ -1943,14 +2408,32 @@ class App:
             ("Scan fixes", self.on_scan_fixes), ("Apply", self.on_apply_fix),
             ("Revert last", self.on_revert_fix), ("Mark reviewed", self.on_review_fix),
             ("Edit recipe", self.on_edit_recipe), ("Details", self.on_fix_info),
+            ("Suggest fixes", self.on_suggest_fixes),
         ):
             toolbar.pack_start(self.button(label, callback), False, False, 0)
-        toolbar.pack_start(
-            self.planned_button("Suggest fixes", "suggestions"), False, False, 0,
-        )
         box.pack_start(toolbar, False, False, 0)
         box.pack_start(scrolled, True, True, 0)
         self.notebook.append_page(box, Gtk.Label(label="Fixes"))
+
+    def on_suggest_fixes(self, _widget: Any = None) -> None:
+        game_id = None
+        prefix_id = None
+        row = self.selected(self.games_view)
+        if row and row[0]:
+            game_id = str(row[0])
+        prefix = self._selected_prefix()
+        if prefix:
+            prefix_id = prefix["id"]
+        if not game_id and not prefix_id:
+            self.show_error("Select a game or a prefix first; suggestions use local metadata")
+            return
+        try:
+            report = suggest(self.ctx.store, self.ctx.paths, prefix_id, game_id)
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self.show_info(describe_suggestions(report))
+        self.log("Dependency suggestions are advisory; nothing was installed")
 
     def refresh_fixes(self) -> None:
         self.fixes_store.clear()
@@ -2119,16 +2602,17 @@ class App:
         box.pack_start(steam_box, False, False, 0)
 
         box.pack_start(
-            Gtk.Label(label="Profiles & portability (planned)", xalign=0.0), False, False, 0,
+            Gtk.Label(label="Config portability", xalign=0.0), False, False, 0,
         )
         portability = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, slot in (
-            ("Performance profiles", "profiles"),
-            ("Export config", "portability"),
-            ("Import config", "portability"),
+        for label, handler in (
+            ("Export config", self.on_export_config),
+            ("Import config", self.on_import_config),
         ):
-            portability.pack_start(self.planned_button(label, slot), False, False, 0)
+            portability.pack_start(self.button(label, handler), False, False, 0)
         box.pack_start(portability, False, False, 0)
+        self.config_profile_status = Gtk.Label(label="", xalign=0.0)
+        box.pack_start(self.config_profile_status, False, False, 0)
 
         box.pack_start(Gtk.Label(label="Updates", xalign=0.0), False, False, 0)
         updates = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -2139,6 +2623,42 @@ class App:
         box.pack_start(updates, False, False, 0)
 
         self.notebook.append_page(box, Gtk.Label(label="Settings"))
+
+    def on_export_config(self, _widget: Any = None) -> None:
+        target = self._ask_file("Export a portable config profile", save=True)
+        if target is None:
+            return
+        if target.suffix.lower() != ".json":
+            target = target.with_name(target.name + ".json")
+        try:
+            profile = create_profile(self.ctx.store, self.ctx.settings)
+            if not self.confirm_changes(
+                profile_preview(profile) + f"\nWrite to: {target}"
+            ):
+                return
+            path = export_profile(
+                profile, target, source_prefix=Path(self.ctx.settings.get("prefixes_dir")),
+            )
+            self.config_profile_status.set_text(f"Exported config profile to {path}")
+            self.log(f"Exported config profile to {path}")
+        except EWTError as exc:
+            self.show_error(str(exc))
+
+    def on_import_config(self, _widget: Any = None) -> None:
+        source = self._ask_file("Choose a portable config profile")
+        if source is None:
+            return
+        try:
+            profile = read_profile(source)
+            if not self.confirm_changes(import_preview(profile, self.ctx.store)):
+                return
+            added = import_profile(profile, self.ctx.store, self.ctx.paths, log=self.log)
+            self.config_profile_status.set_text(
+                "Imported " + ", ".join(f"{count} {name}" for name, count in added.items()) or "Nothing imported"
+            )
+            self.refresh_all()
+        except EWTError as exc:
+            self.show_error(str(exc))
 
     def refresh_settings(self) -> None:
         widgets = self.settings_widgets
