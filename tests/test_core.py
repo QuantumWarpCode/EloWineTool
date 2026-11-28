@@ -1925,6 +1925,7 @@ class TestReleasePackaging(unittest.TestCase):
         self.assertIn("pipx install --system-site-packages --force", text)
         self.assertNotIn("--editable", text)
         self.assertIn("XDG_DATA_HOME", text)
+        self.assertIn("gtk-update-icon-cache", text)
 
     def test_installed_desktop_entry_uses_absolute_command(self):
         if not shutil.which("make"):

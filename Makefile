@@ -2,7 +2,8 @@ PYTHON ?= python3
 PREFIX ?= $(HOME)/.local
 XDG_DATA_HOME ?= $(PREFIX)/share
 APPLICATIONS_DIR ?= $(XDG_DATA_HOME)/applications
-ICONS_DIR ?= $(XDG_DATA_HOME)/icons/hicolor/scalable/apps
+ICON_THEME_DIR ?= $(XDG_DATA_HOME)/icons/hicolor
+ICONS_DIR ?= $(ICON_THEME_DIR)/scalable/apps
 BIN_DIR ?= $(PREFIX)/bin
 PIPX_BIN_DIR ?= $(shell pipx environment --value PIPX_BIN_DIR 2>/dev/null || printf '%s' "$(BIN_DIR)")
 
@@ -28,6 +29,7 @@ desktop:
 icons:
 	mkdir -p $(ICONS_DIR)
 	install -m 0644 share/icons/hicolor/scalable/apps/elowinetool.svg $(ICONS_DIR)/
+	-gtk-update-icon-cache -f -t $(ICON_THEME_DIR)
 
 test:
 	PYTHONPATH=src $(PYTHON) -m unittest discover -s tests -v
