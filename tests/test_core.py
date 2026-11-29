@@ -226,6 +226,8 @@ from elowinetool.store import Store  # noqa: E402
 from elowinetool.updater import (  # noqa: E402
     UpdatePackage,
     _extract_project,
+    download_update,
+    fetch_release,
     fetch_remote_version,
     install_update,
 )
@@ -4784,13 +4786,62 @@ class TestUpdater(unittest.TestCase):
                 archive.addfile(info, io.BytesIO(payload))
         return buffer.getvalue()
 
-    def test_fetch_remote_version_reads_github_pyproject(self):
+    @staticmethod
+    def _release_payload(version: str = "9.8.7") -> bytes:
+        tag = f"v{version}"
+        return json.dumps({
+            "tag_name": tag,
+            "html_url": (
+                "https://github.com/QuantumWarpCode/EloWineTool/releases/tag/" + tag
+            ),
+            "tarball_url": (
+                "https://api.github.com/repos/QuantumWarpCode/EloWineTool/tarball/refs/tags/"
+                + tag
+            ),
+        }).encode("utf-8")
+
+    def test_fetch_release_uses_latest_release_api(self):
         with patch(
             "elowinetool.updater._fetch",
-            return_value=b'[project]\nname = "elowinetool"\nversion = "9.8.7"\n',
+            return_value=self._release_payload(),
+        ) as fetch:
+            release = fetch_release()
+        self.assertEqual(release.version, "9.8.7")
+        self.assertEqual(release.tag, "v9.8.7")
+        self.assertIn("/releases/latest", fetch.call_args.args[0])
+        self.assertEqual(fetch.call_args.kwargs["accept"], "application/vnd.github+json")
+
+    def test_fetch_remote_version_uses_release_tag(self):
+        with patch(
+            "elowinetool.updater._fetch",
+            return_value=self._release_payload(),
         ) as fetch:
             self.assertEqual(fetch_remote_version(), "9.8.7")
-        self.assertIn("raw.githubusercontent.com", fetch.call_args.args[0])
+        self.assertNotIn("raw.githubusercontent.com", fetch.call_args.args[0])
+
+    def test_download_update_uses_release_tarball(self):
+        archive = self._archive()
+        with patch(
+            "elowinetool.updater._fetch",
+            side_effect=[self._release_payload(), archive],
+        ) as fetch:
+            package = download_update()
+        self.assertEqual(package.version, "9.8.7")
+        self.assertEqual(package.archive, archive)
+        self.assertIn("/releases/tag/v9.8.7", package.url)
+        self.assertIn("/tarball/refs/tags/v9.8.7", fetch.call_args_list[1].args[0])
+
+    def test_release_tag_must_be_a_version(self):
+        payload = json.dumps({
+            "tag_name": "main",
+            "html_url": "https://github.com/QuantumWarpCode/EloWineTool/releases/tag/main",
+            "tarball_url": (
+                "https://api.github.com/repos/QuantumWarpCode/EloWineTool/tarball/refs/tags/main"
+            ),
+        }).encode("utf-8")
+        with patch("elowinetool.updater._fetch", return_value=payload):
+            with self.assertRaises(EWTError):
+                fetch_release()
 
     def test_archive_rejects_path_traversal(self):
         buffer = io.BytesIO()

@@ -130,7 +130,7 @@ This removes the pipx install and the desktop menu entry. It does not touch your
 
 ### Update an installed copy
 
-Open **Settings → Check & install update** in the GUI. EloWineTool reads the version published on the current `main` branch, asks for confirmation, then downloads that source archive, reinstalls the pipx package and refreshes the desktop entry and icon. Your games, prefixes, fixes, settings and library state are not modified. Restart EloWineTool after the update completes.
+Open **Settings → Check & install update** in the GUI. EloWineTool reads the latest published GitHub Release, asks for confirmation, then downloads that release's source archive, reinstalls the pipx package and refreshes the desktop entry and icon. Your games, prefixes, fixes, settings and library state are not modified. Restart EloWineTool after the update completes.
 
 `pipx` must be available on `PATH`; the updater never asks for a sudo password.
 

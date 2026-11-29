@@ -1,8 +1,9 @@
-"""Fetch and install the current EloWineTool source published on GitHub."""
+"""Fetch and install the latest EloWineTool GitHub Release."""
 
 from __future__ import annotations
 
 import io
+import json
 import re
 import shutil
 import subprocess
@@ -12,30 +13,42 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Callable
+from urllib.parse import urlparse
 
 from . import __version__
 from .paths import Paths
 from .utils import EWTError
 
 REPOSITORY = "QuantumWarpCode/EloWineTool"
-BRANCH = "main"
-VERSION_URL = f"https://raw.githubusercontent.com/{REPOSITORY}/{BRANCH}/pyproject.toml"
-ARCHIVE_URL = f"https://github.com/{REPOSITORY}/archive/refs/heads/{BRANCH}.tar.gz"
+RELEASE_API_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
+RELEASES_URL = f"https://github.com/{REPOSITORY}/releases"
 USER_AGENT = f"elowinetool/{__version__}"
 TIMEOUT = 30
 MAX_DOWNLOAD = 64 * 1024 * 1024
 _VERSION_RE = re.compile(r"^\s*version\s*=\s*[\"']([^\"']+)[\"']", re.MULTILINE)
+_TAG_VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", re.IGNORECASE)
+_RELEASE_HOSTS = {"api.github.com", "github.com", "codeload.github.com"}
 
 Log = Callable[[str], None]
 
 
 @dataclass(frozen=True)
+class ReleaseInfo:
+    """Metadata for the latest published GitHub Release."""
+
+    version: str
+    tag: str
+    tarball_url: str
+    url: str
+
+
+@dataclass(frozen=True)
 class UpdatePackage:
-    """A downloaded, not-yet-installed GitHub update."""
+    """A downloaded, not-yet-installed GitHub Release."""
 
     version: str
     archive: bytes
-    url: str = ARCHIVE_URL
+    url: str = RELEASES_URL
 
 
 @dataclass(frozen=True)
@@ -44,15 +57,18 @@ class UpdateResult:
 
     previous_version: str
     installed_version: str
-    url: str = ARCHIVE_URL
+    url: str = RELEASES_URL
 
 
 def _no_log(_message: str) -> None:
     return None
 
 
-def _fetch(url: str) -> bytes:
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+def _fetch(url: str, *, accept: str | None = None) -> bytes:
+    headers = {"User-Agent": USER_AGENT}
+    if accept:
+        headers["Accept"] = accept
+    request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
             data = response.read(MAX_DOWNLOAD + 1)
@@ -66,18 +82,55 @@ def _fetch(url: str) -> bytes:
 def _parse_version(text: str) -> str:
     match = _VERSION_RE.search(text)
     if not match:
-        raise EWTError("GitHub pyproject.toml does not contain a version")
+        raise EWTError("Downloaded pyproject.toml does not contain a version")
     return match.group(1).strip()
 
 
+def _version_from_tag(tag: str) -> str:
+    match = _TAG_VERSION_RE.fullmatch(tag.strip())
+    if not match:
+        raise EWTError(f"Latest GitHub Release has an unsupported tag {tag!r}")
+    return match.group(1)
+
+
+def fetch_release() -> ReleaseInfo:
+    """Read metadata for the latest published GitHub Release."""
+    raw = _fetch(RELEASE_API_URL, accept="application/vnd.github+json")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise EWTError("Could not parse GitHub Release metadata") from exc
+    if not isinstance(data, dict):
+        raise EWTError("GitHub Release metadata is not an object")
+
+    tag = str(data.get("tag_name") or "")
+    version = _version_from_tag(tag)
+    tarball_url = str(data.get("tarball_url") or "")
+    parsed = urlparse(tarball_url)
+    if parsed.scheme != "https" or (parsed.hostname or "") not in _RELEASE_HOSTS:
+        raise EWTError("Latest GitHub Release has no usable source archive")
+    release_url = str(data.get("html_url") or f"{RELEASES_URL}/tag/{tag}")
+    return ReleaseInfo(
+        version=version,
+        tag=tag,
+        tarball_url=tarball_url,
+        url=release_url,
+    )
+
+
 def fetch_remote_version() -> str:
-    """Read the project version from the current GitHub branch."""
-    return _parse_version(_fetch(VERSION_URL).decode("utf-8", errors="replace"))
+    """Read the version from the latest published GitHub Release."""
+    return fetch_release().version
 
 
 def download_update() -> UpdatePackage:
-    """Fetch the current version string and source archive from GitHub."""
-    return UpdatePackage(version=fetch_remote_version(), archive=_fetch(ARCHIVE_URL))
+    """Fetch the latest release version and its source archive."""
+    release = fetch_release()
+    return UpdatePackage(
+        version=release.version,
+        archive=_fetch(release.tarball_url),
+        url=release.url,
+    )
 
 
 def _member_parts(member: tarfile.TarInfo) -> tuple[str, ...]:
@@ -176,7 +229,7 @@ def _install_desktop_assets(project: Path, paths: Paths, pipx: str, log: Log) ->
 
 
 def install_update(package: UpdatePackage, paths: Paths, log: Log | None = None) -> UpdateResult:
-    """Reinstall EloWineTool from a downloaded GitHub source archive."""
+    """Reinstall EloWineTool from a downloaded GitHub Release archive."""
     log = log or _no_log
     pipx = shutil.which("pipx")
     if not pipx:
@@ -186,7 +239,7 @@ def install_update(package: UpdatePackage, paths: Paths, log: Log | None = None)
         project = _extract_project(package.archive, Path(tmp) / "source")
         project_version = _parse_version((project / "pyproject.toml").read_text(encoding="utf-8"))
         if project_version != package.version:
-            raise EWTError("Downloaded archive version does not match GitHub")
+            raise EWTError("Downloaded archive version does not match the release tag")
         log(f"Installing EloWineTool {package.version} with pipx")
         _run_command([pipx, "install", "--system-site-packages", "--force", str(project)])
         log("Updating desktop integration")
@@ -199,5 +252,5 @@ def install_update(package: UpdatePackage, paths: Paths, log: Log | None = None)
 
 
 def apply_github_update(paths: Paths, log: Log | None = None) -> UpdateResult:
-    """Fetch and install the current GitHub version in one step."""
+    """Fetch and install the latest GitHub Release in one step."""
     return install_update(download_update(), paths, log)

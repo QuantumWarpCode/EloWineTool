@@ -3748,21 +3748,21 @@ class App:
 
     def on_update_from_github(self, _widget: Any = None) -> None:
         self.update_button.set_sensitive(False)
-        self.log("Checking GitHub for the current version...")
+        self.log("Checking GitHub Releases for the latest version...")
 
         def downloaded(package: UpdatePackage | None) -> None:
             if package is None:
-                self.show_error("Could not check GitHub; see the log for details")
+                self.show_error("Could not check GitHub Releases; see the log for details")
                 self.update_button.set_sensitive(True)
                 return
             if package.version == __version__:
                 message = (
-                    f"GitHub reports {package.version}, the same version as installed.\n"
-                    "Reinstall from GitHub anyway?"
+                    f"GitHub Releases report {package.version}, the same version as installed.\n"
+                    "Reinstall that release anyway?"
                 )
             else:
                 message = (
-                    f"GitHub version {package.version} is available (installed {__version__}).\n"
+                    f"GitHub Release {package.version} is available (installed {__version__}).\n"
                     "Download and install it now?"
                 )
             dialog = self.Gtk.MessageDialog(
@@ -3778,7 +3778,7 @@ class App:
                 self.update_button.set_sensitive(True)
                 return
 
-            self.log(f"Applying GitHub version {package.version}")
+            self.log(f"Applying GitHub Release {package.version}")
 
             def installed(result: UpdateResult | None) -> None:
                 self.update_button.set_sensitive(True)
@@ -3787,7 +3787,7 @@ class App:
                     return
                 self.update_status.set_text(f"Installed: {result.installed_version}")
                 self.show_info(
-                    f"Installed EloWineTool {result.installed_version} from GitHub.\n"
+                    f"Installed EloWineTool {result.installed_version} from GitHub Releases.\n"
                     "Restart EloWineTool to use the updated code."
                 )
 
