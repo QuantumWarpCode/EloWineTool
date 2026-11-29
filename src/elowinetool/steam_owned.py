@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+from . import __version__
 from .games import is_game_installed, make_game
 from .models import Runner
 from .store import Store
@@ -35,6 +36,7 @@ OWNED_GAMES_URL = f"https://{STEAM_API_HOST}/ISteamUser/GetOwnedGames/v0001/"
 API_KEY_URL = "https://steamcommunity.com/dev/apikey"
 MAX_OWNED_BYTES = 4 * 1024 * 1024
 DEFAULT_TIMEOUT = 15
+USER_AGENT = f"EloWineTool/{__version__}"
 _STEAM_ID_RE = re.compile(r"^\d{10,20}$")
 
 
@@ -124,7 +126,7 @@ def fetch_owned_games(
         f"{OWNED_GAMES_URL}?{params}",
         headers={
             "Accept": "application/json",
-            "User-Agent": "EloWineTool/0.2.0",
+            "User-Agent": USER_AGENT,
             "x-webapi-key": key,
         },
         method="GET",

@@ -114,19 +114,6 @@ from .utils import (
 from .winetricks import apply_verbs, describe_apply, list_verbs, normalize_verbs, save_verb_set
 
 
-# GUI slots reserved for the local PLAN.md roadmap. Each slot is visible but
-# inert: it documents where a planned feature will live without claiming the
-# feature already exists. All Tier 1-3 features are now implemented, so no
-# slots remain. The helpers stay available for future roadmap items.
-PLANNED_GUI_SLOTS: dict[str, dict[str, str]] = {}
-
-
-def planned_slot_note(key: str) -> str:
-    """Human-readable tooltip for a reserved GUI slot."""
-    slot = PLANNED_GUI_SLOTS[key]
-    return f"Planned ({slot['plan']}): {slot['title']}"
-
-
 # Short, user-facing help for options whose behavior is not obvious from the
 # label alone. These are advisory descriptions: they never change what a
 # control does.
@@ -598,39 +585,6 @@ class App:
         menu.show_all()
         button.set_popup(menu)
         return button
-
-    def planned_button(self, label: str, slot: str) -> Any:
-        """An inert button marking where a planned feature's action will go."""
-        widget = self.Gtk.Button(label=label)
-        widget.set_sensitive(False)
-        widget.set_tooltip_text(planned_slot_note(slot))
-        return widget
-
-    def _planned_panel(
-        self, slot: str, actions: list[tuple[str, str]] | None = None,
-    ) -> Any:
-        """Build a reserved, clearly-labelled panel for a roadmap feature."""
-        Gtk = self.Gtk
-        info = PLANNED_GUI_SLOTS[slot]
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        box.set_border_width(12)
-        heading = Gtk.Label(label=f"<b>{info['title']}</b>", xalign=0.0)
-        heading.set_use_markup(True)
-        box.pack_start(heading, False, False, 0)
-        badge = Gtk.Label(
-            label=f"PLANNED - {info['plan']} - reserved for a future release",
-            xalign=0.0,
-        )
-        box.pack_start(badge, False, False, 0)
-        body = Gtk.Label(label=info["description"], xalign=0.0)
-        body.set_line_wrap(True)
-        box.pack_start(body, False, False, 0)
-        if actions:
-            toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            for label, action_slot in actions:
-                toolbar.pack_start(self.planned_button(label, action_slot), False, False, 0)
-            box.pack_start(toolbar, False, False, 0)
-        return box
 
     def make_tree(self, columns: list[str], types: list[type]) -> tuple[Any, Any]:
         store = self.Gtk.ListStore(*types)
@@ -1712,8 +1666,8 @@ class App:
         page.pack_start(self.hint(HELP["prefix_scope"]), False, False, 0)
         page.pack_start(scrolled, True, True, 0)
 
-        # The prefix roadmap now has live tools for programs, drives and
-        # backups; only the Tier 3 controller slot remains reserved.
+        # The prefix tab has live tools for programs, drives, backups,
+        # templates and health; no roadmap slots remain.
         self.prefix_tools = Gtk.Notebook()
         self.prefix_tools.append_page(page, Gtk.Label(label="Prefixes"))
         self.prefix_tools.append_page(

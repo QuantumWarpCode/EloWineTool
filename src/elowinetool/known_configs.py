@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import lutris_config, steam_compat
-from .config_bridge import WriteReport, apply_changes, preview_changes
+from .config_bridge import WriteReport, apply_changes, backup_if_exists, preview_changes
 from .store import Store
-from .utils import EWTError, now_iso, read_json
+from .utils import EWTError, now_iso, read_json, steam_is_running
 
 FORMAT = "elowinetool-known-config"
 VERSION = 1
@@ -31,12 +31,22 @@ SETTING_KEYS_BY_LAUNCHER = {
     "lutris": LUTRIS_SETTING_KEYS,
     "steam": STEAM_SETTING_KEYS,
 }
-MATCH_KEYS = tuple(sorted({key for keys in MATCH_KEYS_BY_LAUNCHER.values() for key in keys}))
+ALLOWED_TOP_LEVEL_KEYS = frozenset({
+    "format", "version", "id", "name", "description",
+    "launcher", "match", "settings", "notes",
+})
 _SECRET_MARKERS = (
-    "password", "secret", "api_key", "apikey", "credential",
-    "authorization", "access_key", "private_key",
+    "password", "passwd", "pwd", "passphrase", "secret",
+    "api_key", "apikey", "credential", "authorization",
+    "auth", "auth_token", "authkey", "access_key", "private_key",
+    "token", "session", "cookie", "bearer", "otp",
 )
-_PATH_TOKEN = re.compile(r"(?<![\w])(~?/[A-Za-z0-9_./\-]+|[A-Za-z]:\\[^\s]+)")
+_PATH_TOKEN = re.compile(
+    r'(?<![\w])(?:~[/\\]|~[^/\s]+[/\\]|'
+    r'[A-Za-z]:[\\/]|'
+    r'\\\\[A-Za-z0-9_.\-]+\\|'
+    r'/(?:home|mnt|usr|etc|var|opt|tmp|root|run|srv|media|proc|sys|dev|Users|Applications)/)'
+)
 
 Confirm = Callable[[str], bool]
 Log = Callable[[str], None]
@@ -64,8 +74,12 @@ def read_known_config(path: Path) -> dict[str, Any]:
     data = read_json(path, None, strict=True)
     if not isinstance(data, dict) or data.get("format") != FORMAT:
         raise EWTError(f"Not an EloWineTool known config: {path}")
+    _reject_personal_data(data)
     if data.get("version") != VERSION:
         raise EWTError(f"Unsupported known config version: {data.get('version')}")
+    unknown_fields = sorted(set(data) - ALLOWED_TOP_LEVEL_KEYS)
+    if unknown_fields:
+        raise EWTError(f"Unknown known config fields: {', '.join(unknown_fields)}")
     for key in ("id", "name"):
         if not isinstance(data.get(key), str) or not data[key].strip():
             raise EWTError(f"Known config field {key!r} must be a non-empty string")
@@ -111,8 +125,6 @@ def read_known_config(path: Path) -> dict[str, Any]:
             or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
         ):
             raise EWTError("Known config setting env must be an object of string values")
-
-    _reject_personal_data(data)
     return data
 
 
@@ -137,7 +149,7 @@ def describe_import(config: dict[str, Any], store: Store) -> str:
     return "\n".join([
         describe_known_config(config),
         f"  import: {status}",
-        "Local launcher configs are resolved only when the known config is applied.",
+        "Importing is inert; info and apply resolve local launcher configs.",
     ])
 
 
@@ -159,15 +171,14 @@ def import_known_config(
         emit(f"Known config already imported: {record_id}")
         return {"imported": False, "id": record_id, "reason": "already-imported"}
 
-    from .config_bridge import backup_file
-
-    backup = backup_file(paths.state_file)
+    backup = backup_if_exists(paths.state_file)
     stored = dict(config)
     stored["imported_at"] = now_iso()
     with store.transaction():
-        store.add_known_config(stored)
-    emit(f"Imported known config {record_id}; state backup: {backup.name}")
-    return {"imported": True, "id": record_id, "backup": str(backup)}
+        stored_id = store.add_known_config(stored)
+    detail = f"state backup: {backup.name}" if backup else "no prior state file to back up"
+    emit(f"Imported known config {stored_id}; {detail}")
+    return {"imported": True, "id": stored_id, "backup": str(backup) if backup else None}
 
 
 def resolve_targets(
@@ -218,11 +229,7 @@ def describe_resolved(entry: Any, config: dict[str, Any]) -> dict[str, Any]:
 def lutris_values(config: dict[str, Any]) -> dict[str, Any]:
     """Translate portable known-config settings into Lutris editor values."""
     settings = config.get("settings", {})
-    values: dict[str, Any] = {key: settings[key] for key in LUTRIS_SETTING_KEYS if key in settings}
-    if "env" in values:
-        env = values["env"]
-        values["env"] = "\n".join(f"{key}={value}" for key, value in env.items())
-    return values
+    return {key: settings[key] for key in LUTRIS_SETTING_KEYS if key in settings}
 
 
 def already_satisfied(entry: Any, config: dict[str, Any]) -> bool:
@@ -231,14 +238,19 @@ def already_satisfied(entry: Any, config: dict[str, Any]) -> bool:
         desired = str(config.get("settings", {}).get("compat_tool", "")).strip()
         return bool(desired) and (
             str(entry.compat_tool) == desired
+            and not str(entry.config or "")
             and str(entry.priority) == steam_compat.FORCED_PRIORITY
+            and entry.installed
         )
     current = lutris_config.describe(entry)
     for key, desired in config.get("settings", {}).items():
         if key == "env":
-            actual = {str(k): str(v) for k, v in (current.get("env") or {}).items()}
-            wanted = {str(k): str(v) for k, v in desired.items()}
-            if actual != wanted:
+            actual = {
+                str(k).strip(): str(v).strip()
+                for k, v in (current.get("env") or {}).items()
+            }
+            wanted = {str(k).strip(): str(v).strip() for k, v in desired.items()}
+            if any(actual.get(name) != value for name, value in wanted.items()):
                 return False
         elif str(current.get(key, "")) != str(desired):
             return False
@@ -256,9 +268,12 @@ def build_changes(
     ]
     if config.get("launcher") == "steam":
         tool = str(config["settings"]["compat_tool"])
-        return [steam_compat.propose_change(entry, tool) for entry in targets]
+        return steam_compat.propose_changes(targets, tool)
     values = lutris_values(config)
-    return [lutris_config.propose_change(entry, values) for entry in targets]
+    return [
+        lutris_config.propose_change(entry, values, merge_env=True)
+        for entry in targets
+    ]
 
 
 def apply_preview(config: dict[str, Any], changes: Iterable[Any]) -> str:
@@ -289,6 +304,8 @@ def apply_known_config(
     if not active:
         emit("No known config changes to apply")
         return WriteReport()
+    if config.get("launcher") == "steam" and steam_is_running():
+        raise EWTError("Steam is running; fully exit Steam before applying Steam known configs")
     if confirm is not None and not confirm(apply_preview(config, active)):
         emit("Known config apply cancelled")
         return WriteReport(cancelled=True)

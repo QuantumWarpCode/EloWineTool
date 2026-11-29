@@ -31,7 +31,11 @@ A universal Linux game launcher that collects the games you already own in one C
 
 - Linux
 - Python 3.10 or newer
-- CLI dependencies: none beyond the Python standard library
+- CLI core: none beyond the Python standard library
+
+### Required for Lutris YAML features
+
+- PyYAML (`python3-yaml` or the `yaml` Python package) is needed to inspect, import and edit Lutris YAML configs, including Lutris known configs.
 
 ### Required only for the GUI
 
@@ -190,7 +194,7 @@ ewt --json games list
 | Config | `ewt config show`, `ewt config set preferences.gamemode true`, `ewt config edit`, `ewt config paths` |
 | Other | `ewt launchers list`, `ewt minecraft list`, `ewt doctor`, `ewt gui`, `ewt --version` |
 
-External config writes to Steam, Lutris, prefix drive mappings, performance profiles, Protontricks actions and imported libraries always show a preview first. In an interactive terminal you are prompted to confirm; in scripts pass `--yes` after reviewing the preview, or use `--dry-run` to print it without writing. Every confirmed write to an existing file creates a timestamped `.ewt-*.bak` backup beside the original file. Prefix backups and exported config profiles go only to a location you choose outside the repository.
+Writes through the config bridge — Steam Launch Options and compatibility mappings, Lutris edits, prefix drive mappings, performance profiles and known-config application — always show a preview first. In an interactive terminal you are prompted to confirm; in scripts pass `--yes` after reviewing the preview, or use `--dry-run` to print it without writing. Protontricks commands also preview and require confirmation. Some importers and ordinary metadata edits save directly; use `--dry-run` where the command offers it to inspect the plan first. Every confirmed bridge write to an existing file creates a timestamped `.ewt-*.bak` backup beside the original file. Prefix backups and exported config profiles go only to a location you choose outside the repository.
 
 `ewt games desktop --all` creates one EloWineTool `.desktop` file per installed game and uses an absolute `ewt` path so icons work without a shell `PATH`. It checks XDG application directories for entries already created by the game's source (Steam app IDs, Lutris game IDs/URIs, Heroic, itch.io, Bottles, Minecraft launchers and Waydroid packages) and skips them. Existing EloWineTool entries are refreshed only when their command is stale, with a timestamped backup first. New files and refreshes are previewed and confirmed; use `ewt games desktop <id>` for a single game, or add `--dry-run` to inspect the plan without writing.
 
@@ -247,7 +251,7 @@ Protontricks is not bundled or installed by EloWineTool. It is used only when `p
 
 `ewt profiles export <target>` writes a portable JSON profile of games, prefixes, verb sets, templates and preferences. Personal paths and credential-like fields are scrubbed, and exports are refused inside the repository. `ewt profiles import <source>` is additive: existing records keep their IDs, preferences are untouched, and the library state is backed up first.
 
-Known configs are a second portable format for shareable launcher fixes. `elowinetool-known-config` v1 files use a generic `launcher`, `match` and `settings` shape; adapters exist for Lutris and Steam compatibility-tool mappings. Imports refuse secrets and absolute paths, store only inert metadata and back up the library state. Local config files are discovered only when `ewt known-configs apply <id>` runs: match groups are combined with AND logic, while entries inside each group are alternatives. Lutris supports `match.names`, `match.slugs`, `match.runners` and settings `wine_version`, `dxvk`, `vkd3d`, `fsync`, `esync`, `env`; Steam supports `match.names`, `match.appids` and the `compat_tool` setting. Applying reuses the config bridge, so every matched file is previewed, backed up and confirmed before it changes. Use `ewt known-configs info <id>` for a read-only match summary and `ewt known-configs apply <id> --dry-run` to inspect the exact local diff.
+Known configs are a second portable format for shareable launcher fixes. `elowinetool-known-config` v1 files use a generic `launcher`, `match` and `settings` shape; adapters exist for Lutris and Steam compatibility-tool mappings. Imports refuse secrets, absolute paths and unknown fields, store only inert metadata and back up the library state when one exists. Match groups are combined with AND logic, while entries inside each group are alternatives; names are compared exactly, ignoring case only. Lutris supports `match.names`, `match.slugs`, `match.runners` and settings `wine_version`, `dxvk`, `vkd3d`, `fsync`, `esync`, `env`; Steam supports `match.names`, `match.appids` and the `compat_tool` setting. For Lutris, specified `env` keys are merged into the target runner-options section so unrelated variables are preserved. Both `ewt known-configs info <id>` and `ewt known-configs apply <id>` resolve local files; only `import` is inert. Applying reuses the config bridge, so every matched file is previewed, backed up and confirmed before it changes; Steam mappings are applied only after Steam has fully exited. Known configs are currently CLI-only. Use `ewt known-configs info <id>` for a read-only match summary and `ewt known-configs apply <id> --dry-run` to inspect the exact local diff.
 
 `ewt fixes suggest --prefix <id>` (or **Fixes → Suggest fixes for selection** in the GUI) offers advisory verbs and fixes based on the current game or prefix selection and local metadata. It never installs anything; use the existing verb and fix flows, which keep their dry-run and confirmation steps, to act on a suggestion.
 
@@ -262,7 +266,7 @@ The bundled catalog lives in `src/elowinetool/runner_catalog.json`. It is genera
 - Installed versions are selectable.
 - Catalog-only versions are shown as `uninstalled` and cannot be used until installed externally.
 - `ewt runners available --offline` compares installed runners to the bundled catalog without any network access.
-- The online check reports Wine, GE-Proton and Wine-GE metadata from curated official sources. One offline source does not fail the whole check, and nothing is written, downloaded, installed or removed.
+- The online check reports Wine, GE-Proton and Wine-GE metadata from curated official sources. Wine-GE entries are historical because the upstream project is archived and no longer publishes new builds. One offline source does not fail the whole check, and nothing is written, downloaded, installed or removed.
 - **Show only recommended** keeps one sensible current build per family and hides older/nightly/RC/TKG builds. Steam's rolling Proton channels are kept as distinct current channels.
 
 Maintainers can regenerate the catalog with:
@@ -514,9 +518,9 @@ ewt config set extra_wine_paths '["/opt/wine-custom"]'
 ewt config set preferences.wine_debug "-all"
 ```
 
-`XDG_CONFIG_HOME` and `XDG_DATA_HOME` override the defaults above. Older releases used the misspelled directory name `elowiinetool`; on first run EloWineTool automatically moves those folders to the corrected `elowinetool` names, preserving your games, prefixes, settings and covers.
+`XDG_CONFIG_HOME` and `XDG_DATA_HOME` override the defaults above. Older releases used the misspelled directory name `elowiinetool`; on first run EloWineTool automatically merges those folders into the corrected `elowinetool` names. Files that would overwrite an existing file are left in place for manual review rather than being silently replaced.
 
-**Nothing personal is stored in this repository.** Game lists, prefixes, logs, Steam configuration and cached covers live in your own config/data directories, outside the source tree.
+**The project files do not contain your game library or launcher state.** Game lists, prefixes, logs, Steam configuration, account IDs and cached covers live in your own config/data directories, outside the source tree. A local checkout's `.git/config` may still contain the remote URL you configured for that checkout.
 
 ## Cover art and privacy
 
@@ -530,7 +534,7 @@ Cover lookup order:
 6. Steam CDN (cached locally on first use).
 7. Minecraft front box art from TheGamesDB.
 
-Network access is used only for Steam and TheGamesDB cover downloads. There is no telemetry or account/password storage. If a download fails, a marker prevents repeated attempts for 24 hours.
+Cover lookup uses the network only for Steam CDN and TheGamesDB artwork. Other explicit commands may also use the network: update checks, runner availability checks and the optional Steam owned-games metadata import. There is no telemetry or account/password storage. If a cover download fails, a marker prevents repeated attempts for 24 hours.
 
 ## Troubleshooting
 

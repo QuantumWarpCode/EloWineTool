@@ -10,9 +10,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .paths import Paths
 from .utils import expand, find_steam_roots, slugify
 
+USER_AGENT = f"EloWineTool/{__version__}"
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
 COVER_SIZE = (180, 270)
 _DOWNLOAD_TIMEOUT = 6
@@ -297,7 +299,7 @@ def _apk_splash_cover(game: dict[str, Any], destination: Path) -> Path | None:
 
 def _download(url: str, destination: Path) -> bool:
     """Download an image if it has a recognizable image signature."""
-    request = urllib.request.Request(url, headers={"User-Agent": "EloWineTool/1.0"})
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=_DOWNLOAD_TIMEOUT) as response:
             data = response.read(4_000_000)

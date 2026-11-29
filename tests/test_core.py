@@ -12,7 +12,7 @@ import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -95,12 +95,10 @@ try:  # PyGObject is GUI-only; the CLI test suite must run without it.
     from elowinetool.gui import (  # noqa: E402
         GAME_FIELD_HELP,
         HELP,
-        PLANNED_GUI_SLOTS,
         game_row,
     )
 except ImportError as exc:  # pragma: no cover - depends on the host
     game_row = None  # type: ignore[assignment]
-    PLANNED_GUI_SLOTS = {}  # type: ignore[assignment]
     HELP = {}  # type: ignore[assignment]
     GAME_FIELD_HELP = {}  # type: ignore[assignment]
     GUI_IMPORT_ERROR = str(exc)
@@ -3091,14 +3089,6 @@ class TestSteamConfigBridge(unittest.TestCase):
             self.assertEqual(options["221641"], "-b")
 
 
-class TestPlannedGuiSlots(unittest.TestCase):
-    """All implemented roadmap features have live controls, not inert slots."""
-
-    @unittest.skipIf(bool(GUI_IMPORT_ERROR), GUI_IMPORT_ERROR or "GUI unavailable")
-    def test_no_roadmap_slots_remain(self):
-        self.assertEqual(PLANNED_GUI_SLOTS, {})
-
-
 class TestPrefixHealth(unittest.TestCase):
     """Health checks are read-only and report useful prefix state."""
 
@@ -3804,7 +3794,8 @@ class TestKnownConfigs(_Tier2Base):
                 preview = apply_preview(config, changes)
                 self.assertIn('"proton_experimental"', preview)
                 self.assertIn('"250"', preview)
-                report = apply_known_config(config, changes, confirm=lambda _: True)
+                with patch("elowinetool.known_configs.steam_is_running", return_value=False):
+                    report = apply_known_config(config, changes, confirm=lambda _: True)
                 self.assertEqual(report.updated, [config_file])
                 self.assertEqual(len(report.backups), 1)
                 fresh = steam_compat.list_entries([root])[0]
@@ -3860,6 +3851,339 @@ class TestKnownConfigs(_Tier2Base):
         self.assertEqual(before, after)
         self.assertEqual(emitted[0]["config"]["id"], config_id)
         self.assertIn("No configuration changes", emitted[1]["preview"])
+
+    def test_import_and_remove_without_a_state_file(self):
+        config = read_known_config(self._write_source(self._config_data()))
+        self.paths.state_file.unlink()
+        result = import_known_config(config, self.store, self.paths)
+        self.assertTrue(result["imported"])
+        self.assertIsNone(result["backup"])
+        self.assertTrue(self.paths.state_file.is_file())
+
+        self.paths.state_file.unlink()
+        ctx = SimpleNamespace(
+            store=self.store,
+            paths=self.paths,
+            emit=lambda _data, _text: None,
+        )
+        with patch("elowinetool.cli.confirm_changes", return_value=True):
+            cmd_known_configs(
+                SimpleNamespace(
+                    action="remove", id=result["id"], dry_run=False, yes=False,
+                ),
+                ctx,
+            )
+        self.assertIsNone(self.store.get_known_config(result["id"]))
+
+    def test_screening_covers_common_secret_and_path_variants(self):
+        for field in ("token", "auth", "session", "cookie", "pwd", "passphrase"):
+            with self.subTest(field=field):
+                bad = self._config_data()
+                bad[field] = "nope"
+                with self.assertRaisesRegex(EWTError, "credential-like"):
+                    read_known_config(self._write_source(bad))
+        for value in (
+            "~/Games/Demo", "~alice/.wine", "C:/Games/Demo", r"C:\Games\Demo",
+            r"\\server\share\game", "/usr/bin/wine",
+        ):
+            with self.subTest(value=value):
+                bad = self._config_data()
+                bad["notes"] = [f"Installed in {value}"]
+                with self.assertRaisesRegex(EWTError, "local path"):
+                    read_known_config(self._write_source(bad))
+        bad = self._config_data()
+        bad["extra"] = "ignored"
+        with self.assertRaisesRegex(EWTError, "Unknown known config fields"):
+            read_known_config(self._write_source(bad))
+
+    def test_steam_apply_refuses_while_steam_is_running(self):
+        config = read_known_config(self._write_source(self._steam_config_data()))
+        root, config_file = self._steam_root()
+        changes = build_changes(config, steam_compat.list_entries([root]))
+        before = config_file.read_bytes()
+        with patch("elowinetool.known_configs.steam_is_running", return_value=True):
+            with self.assertRaisesRegex(EWTError, "Steam is running"):
+                apply_known_config(config, changes, confirm=lambda _: True)
+        self.assertEqual(config_file.read_bytes(), before)
+
+    def test_cli_steam_apply_refuses_while_steam_is_running(self):
+        config = read_known_config(self._write_source(self._steam_config_data()))
+        self.assertTrue(import_known_config(config, self.store, self.paths)["imported"])
+        root, config_file = self._steam_root()
+        entries = steam_compat.list_entries([root])
+        before = config_file.read_bytes()
+        ctx = SimpleNamespace(
+            store=self.store,
+            paths=self.paths,
+            emit=lambda _data, _text: None,
+        )
+        with patch("elowinetool.known_configs.steam_compat.list_entries", return_value=entries), \
+             patch("elowinetool.cli.steam_is_running", return_value=True):
+            with self.assertRaisesRegex(EWTError, "Steam is running"):
+                cmd_known_configs(
+                    SimpleNamespace(
+                        action="apply", id=config["id"], dry_run=False, yes=True,
+                    ),
+                    ctx,
+                )
+        self.assertEqual(config_file.read_bytes(), before)
+
+    def test_multiple_steam_matches_share_one_file_change(self):
+        root = self.root / "steam-multi"
+        (root / "config").mkdir(parents=True)
+        (root / "steamapps").mkdir(parents=True)
+        for appid in ("221640", "221641"):
+            (root / "steamapps" / f"appmanifest_{appid}.acf").write_text(
+                f'"AppState"\n{{\n\t"appid"\t\t"{appid}"\n'
+                f'\t"name"\t\t"Game {appid}"\n}}\n',
+                encoding="utf-8",
+            )
+        config_file = root / "config" / "config.vdf"
+        config_file.write_text(
+            '"InstallConfigStore"\n{\n\t"Software"\n\t{\n\t\t"Valve"\n\t\t{\n'
+            '\t\t\t"Steam"\n\t\t\t{\n\t\t\t\t"CompatToolMapping"\n\t\t\t\t{\n'
+            '\t\t\t\t\t"0"\n\t\t\t\t\t{\n\t\t\t\t\t\t"name"\t\t"proton_experimental"\n'
+            '\t\t\t\t\t\t"config"\t\t""\n\t\t\t\t\t\t"priority"\t\t"75"\n'
+            '\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n',
+            encoding="utf-8",
+        )
+        data = self._config_data()
+        data.update({
+            "id": "steam-multi-test",
+            "name": "Steam multi test",
+            "launcher": "steam",
+            "match": {"appids": ["221640", "221641"]},
+            "settings": {"compat_tool": "proton_experimental"},
+        })
+        config = read_known_config(self._write_source(data))
+        entries = steam_compat.list_entries([root])
+        self.assertEqual(len(entries), 2)
+        changes = build_changes(config, entries)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0].path, config_file)
+        with patch("elowinetool.known_configs.steam_is_running", return_value=False):
+            report = apply_known_config(config, changes, confirm=lambda _: True)
+        self.assertEqual(report.updated, [config_file])
+        self.assertEqual(len(report.backups), 1)
+        for fresh in steam_compat.list_entries([root]):
+            self.assertTrue(already_satisfied(fresh, config))
+        self.assertEqual(build_changes(config, steam_compat.list_entries([root])), [])
+
+    def test_steam_vdf_handles_casing_crlf_and_inline_blocks(self):
+        crlf = (
+            '"InstallConfigStore"\r\n{\r\n'
+            '\t"compattoolmapping"\r\n\t{\r\n'
+            '\t\t"289070"\r\n\t\t{\r\n'
+            '\t\t\t"Name"\t\t"old"\r\n'
+            '\t\t\t"Config"\t\t"beta"\r\n'
+            '\t\t\t"Priority"\t\t"75"\r\n'
+            '\t\t}\r\n\t}\r\n}\r\n'
+        )
+        updated = steam_compat.render_change(crlf, "289070", "proton_experimental")
+        self.assertEqual(updated.count("\r\n"), crlf.count("\r\n"))
+        self.assertNotIn('"Name"', updated)
+        self.assertNotIn('"Priority"', updated)
+        self.assertIn('"name"\t\t"proton_experimental"', updated)
+        self.assertIn('"priority"\t\t"250"', updated)
+        self.assertEqual(updated.count('"name"'), 1)
+        self.assertEqual(updated.count('"priority"'), 1)
+
+        inline = (
+            '"InstallConfigStore"\n{\n'
+            '"CompatToolMapping" { "289070" { "Name" "old" "Config" "beta" "Priority" "75" } }\n'
+            "}\n"
+        )
+        updated = steam_compat.render_change(inline, "289070", "proton_experimental")
+        self.assertIn(
+            '"289070" { "name" "proton_experimental" "config" "" "priority" "250" }',
+            updated,
+        )
+        inline_missing = (
+            '"InstallConfigStore"\n{\n'
+            '"CompatToolMapping" { "0" { "name" "proton_experimental" "config" "" "priority" "75" } }\n'
+            "}\n"
+        )
+        updated = steam_compat.render_change(
+            inline_missing, "289070", "proton_experimental"
+        )
+        self.assertIn('"289070" { "name" "proton_experimental"', updated)
+
+    def test_steam_vdf_rejects_invalid_utf8(self):
+        bad = self.root / "bad-config.vdf"
+        bad.write_bytes(b'"InstallConfigStore"\n{\n\xff\n}\n')
+        entry = steam_compat.SteamCompatEntry(
+            appid="289070", name="Broken", path=bad,
+            compat_tool="", config="", priority="",
+        )
+        with self.assertRaisesRegex(EWTError, "not valid UTF-8"):
+            steam_compat.propose_changes([entry], "proton_experimental")
+
+    def test_stale_steam_mappings_are_not_treated_as_installed(self):
+        root = self.root / "steam-stale"
+        (root / "config").mkdir(parents=True)
+        (root / "steamapps").mkdir(parents=True)
+        (root / "steamapps" / "appmanifest_289070.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"289070"\n'
+            '\t"name"\t\t"Civ VI"\n}\n',
+            encoding="utf-8",
+        )
+        (root / "config" / "config.vdf").write_text(
+            '"InstallConfigStore"\n{\n\t"Software"\n\t{\n\t\t"Valve"\n\t\t{\n'
+            '\t\t\t"Steam"\n\t\t\t{\n\t\t\t\t"CompatToolMapping"\n\t\t\t\t{\n'
+            '\t\t\t\t\t"999999"\n\t\t\t\t\t{\n\t\t\t\t\t\t"name"\t\t"proton_experimental"\n'
+            '\t\t\t\t\t\t"config"\t\t""\n\t\t\t\t\t\t"priority"\t\t"250"\n'
+            '\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            [entry.appid for entry in steam_compat.list_entries([root])],
+            ["289070"],
+        )
+        self.assertEqual(
+            sorted(
+                entry.appid
+                for entry in steam_compat.list_entries([root], installed_only=False)
+            ),
+            ["289070", "999999"],
+        )
+
+    def test_lutris_env_merge_and_runner_options_alignment(self):
+        home = self.root / "home"
+        config_dir = home / ".local/share/lutris/games"
+        config_dir.mkdir(parents=True)
+        config_file = config_dir / "demo.yml"
+        config_file.write_text(
+            "runner: wine\n"
+            "game_slug: demo\n"
+            "name: Demo\n"
+            "wine:\n"
+            "  version: GE-Proton11-15-x86_64\n"
+            "runner_options:\n"
+            "  version: GE-Proton11-15-x86_64\n"
+            "  env:\n"
+            "    FOO: bar\n"
+            "    DXVK_HUD: ' 1 '\n",
+            encoding="utf-8",
+        )
+        data = self._config_data()
+        data.update({
+            "id": "lutris-env-merge-test",
+            "name": "Lutris env merge test",
+            "match": {"names": ["Demo"]},
+            "settings": {
+                "wine_version": "GE-Proton11-14-x86_64",
+                "env": {"DXVK_HUD": "1"},
+            },
+        })
+        config = read_known_config(self._write_source(data))
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            clear_launcher_caches()
+            entries = list_lutris_configs()
+            changes = build_changes(config, entries)
+            self.assertEqual(len(changes), 1)
+            report = apply_known_config(config, changes, confirm=lambda _: True)
+            self.assertEqual(report.updated, [config_file])
+            text = config_file.read_text(encoding="utf-8")
+            self.assertIn("FOO: bar", text)
+            self.assertIn("DXVK_HUD: '1'", text)
+            clear_launcher_caches()
+            fresh = list_lutris_configs()
+            self.assertEqual(describe_lutris_config(fresh[0])["wine_version"],
+                             "GE-Proton11-14-x86_64")
+            self.assertTrue(already_satisfied(fresh[0], config))
+            self.assertEqual(build_changes(config, fresh), [])
+
+
+class TestConfirmationRefusals(unittest.TestCase):
+    """A negative answer at a CLI prompt must never fall through to a write."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = Store(Paths(self.root / "config", self.root / "data"))
+        self.emitted: list[Any] = []
+        exe = self.root / "Game.exe"
+        exe.write_bytes(b"exe")
+        self.game = make_game(
+            "Game", runner_id="proton-test", exe=str(exe), steam_appid="221640",
+        )
+        self.game_id = self.store.add_game(self.game)
+        self.ctx = SimpleNamespace(
+            store=self.store,
+            paths=Paths(self.root / "config", self.root / "data"),
+            settings=Settings(Paths(self.root / "config", self.root / "data")),
+            tools={
+                "protontricks": "/usr/bin/protontricks",
+                "protontricks-launch": "/usr/bin/protontricks-launch",
+            },
+            runner=Mock(return_value=object()),
+            as_json=False,
+            emit=lambda data, _text: self.emitted.append(data),
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_steam_launch_options_refusal(self):
+        change = FileChange(
+            self.root / "config.vdf", "before\n", "after\n", label="Steam"
+        )
+        with patch("elowinetool.cli.confirm_changes", return_value=False), \
+             patch("elowinetool.cli.steam_is_running", return_value=False), \
+             patch("elowinetool.cli.steam_launch_options", return_value={}), \
+             patch("elowinetool.cli.propose_steam_changes", return_value=[change]), \
+             patch("elowinetool.cli.apply_steam_options") as writer:
+            cmd_games(
+                SimpleNamespace(
+                    action="steam-launch-options", id=self.game_id,
+                    options="--test", dry_run=False, yes=False,
+                ),
+                self.ctx,
+            )
+        writer.assert_not_called()
+
+    def test_protontricks_actions_refusal(self):
+        with patch("elowinetool.cli.confirm_changes", return_value=False), \
+             patch("elowinetool.cli.apply_protontricks_verbs") as verbs, \
+             patch("elowinetool.cli.launch") as launch:
+            cmd_protontricks(
+                SimpleNamespace(
+                    action="verbs", id=self.game_id, verbs=["d3dx9"],
+                    set_id=None, dry_run=False, yes=False,
+                ),
+                self.ctx,
+            )
+            cmd_protontricks(
+                SimpleNamespace(
+                    action="launch", id=self.game_id, exe=self.game["exe"],
+                    game_args="", runner="proton-test", dry_run=False,
+                    no_wait=False, yes=False,
+                ),
+                self.ctx,
+            )
+        verbs.assert_not_called()
+        launch.assert_not_called()
+        self.ctx.runner.assert_not_called()
+
+    def test_lutris_edit_refusal(self):
+        entry = SimpleNamespace(
+            name="Demo", slug="demo", key="demo", runner="wine",
+            path=self.root / "demo.yml",
+            config={"game": {"name": "Demo"}, "wine": {"version": "old"}},
+        )
+        change = FileChange(entry.path, "before\n", "after\n", label="Lutris")
+        with patch("elowinetool.cli.confirm_changes", return_value=False), \
+             patch("elowinetool.cli.find_lutris_config", return_value=entry), \
+             patch("elowinetool.cli.propose_lutris_change", return_value=change), \
+             patch("elowinetool.cli.apply_lutris_config") as writer:
+            cmd_lutris(
+                SimpleNamespace(
+                    action="edit", id="demo", values=["dxvk=false"],
+                    dry_run=False, yes=False,
+                ),
+                self.ctx,
+            )
+        writer.assert_not_called()
 
 
 class TestDependencySuggestions(_Tier2Base):
@@ -4085,6 +4409,7 @@ class TestReleasePackaging(unittest.TestCase):
         text = (self.ROOT / "pyproject.toml").read_text(encoding="utf-8")
         for expected in ('license = {file = "LICENSE"}', "authors = [", "classifiers = ["):
             self.assertIn(expected, text)
+        self.assertIn(f'version = "{__version__}"', text)
 
     def test_makefile_installs_a_normal_package(self):
         text = (self.ROOT / "Makefile").read_text(encoding="utf-8")

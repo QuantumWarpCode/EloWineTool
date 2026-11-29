@@ -19,6 +19,7 @@ uninstall:
 	rm -f $(APPLICATIONS_DIR)/elowinetool.desktop
 	rm -f $(APPLICATIONS_DIR)/elowiinetool.desktop
 	rm -f $(ICONS_DIR)/elowinetool.svg
+	rm -f $(ICONS_DIR)/elowiinetool.svg
 
 desktop:
 	mkdir -p $(APPLICATIONS_DIR)

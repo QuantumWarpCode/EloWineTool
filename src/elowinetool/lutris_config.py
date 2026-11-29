@@ -40,6 +40,17 @@ def _section(config: dict[str, Any], name: str) -> dict[str, Any]:
     return result
 
 
+def _wine_section(config: dict[str, Any], create: bool = False) -> dict[str, Any]:
+    """Use the same runner-options section for reading and writing settings."""
+    runner_options = config.get("runner_options")
+    if isinstance(runner_options, dict):
+        return runner_options
+    wine = config.get("wine")
+    if isinstance(wine, dict):
+        return wine
+    return _section(config, "wine") if create else {}
+
+
 def list_configs() -> list[LutrisConfigEntry]:
     """Return every installed Lutris game that has a YAML config file."""
     entries: list[LutrisConfigEntry] = []
@@ -81,15 +92,11 @@ def find_config(needle: str) -> LutrisConfigEntry:
 def describe(entry: LutrisConfigEntry) -> dict[str, Any]:
     """Flatten the useful parts of a Lutris config for inspection."""
     game = entry.config.get("game") if isinstance(entry.config.get("game"), dict) else {}
-    wine = entry.config.get("wine") if isinstance(entry.config.get("wine"), dict) else {}
-    runner_options = (
-        entry.config.get("runner_options")
-        if isinstance(entry.config.get("runner_options"), dict) else {}
-    )
+    settings = _wine_section(entry.config)
     system = entry.config.get("system") if isinstance(entry.config.get("system"), dict) else {}
 
     def value(key: str, default: Any = None) -> Any:
-        return wine.get(key, runner_options.get(key, default))
+        return settings.get(key, default)
 
     return {
         "id": entry.key,
@@ -110,7 +117,7 @@ def describe(entry: LutrisConfigEntry) -> dict[str, Any]:
 
 
 def build_config(
-    entry: LutrisConfigEntry, values: dict[str, Any]
+    entry: LutrisConfigEntry, values: dict[str, Any], merge_env: bool = False
 ) -> dict[str, Any]:
     """Apply allowed editor values to a copy of a Lutris YAML config."""
     config = copy.deepcopy(entry.config)
@@ -121,15 +128,30 @@ def build_config(
             game[key] = str(values[key] or "").strip()
     wine_keys = {"wine_version", *LUTRIS_BOOL_FIELDS, "env"}
     if any(key in values for key in wine_keys):
-        runner_options = config.get("runner_options")
-        target = runner_options if isinstance(runner_options, dict) else _section(config, "wine")
+        target = _wine_section(config, create=True)
         if "wine_version" in values:
             target["version"] = str(values["wine_version"] or "").strip()
         for key in LUTRIS_BOOL_FIELDS:
             if key in values:
                 target[key] = parse_bool(values[key], key)
         if "env" in values:
-            target["env"] = dict(parse_env_text(str(values["env"] or "")))
+            if isinstance(values["env"], dict):
+                requested = {
+                    str(key).strip(): str(value).strip()
+                    for key, value in values["env"].items()
+                }
+            else:
+                requested = dict(parse_env_text(str(values["env"] or "")))
+            if merge_env:
+                current = target.get("env")
+                merged = {
+                    str(key).strip(): str(value).strip()
+                    for key, value in (current.items() if isinstance(current, dict) else [])
+                }
+                merged.update(requested)
+                target["env"] = merged
+            else:
+                target["env"] = requested
     return config
 
 
@@ -141,12 +163,14 @@ def render_config(config: dict[str, Any]) -> str:
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True, default_flow_style=False)
 
 
-def propose_change(entry: LutrisConfigEntry, values: dict[str, Any]) -> FileChange:
+def propose_change(
+    entry: LutrisConfigEntry, values: dict[str, Any], merge_env: bool = False
+) -> FileChange:
     before = entry.path.read_text(encoding="utf-8", errors="replace")
     return FileChange(
         path=entry.path,
         before=before,
-        after=render_config(build_config(entry, values)),
+        after=render_config(build_config(entry, values, merge_env=merge_env)),
         label=f"Lutris: {entry.name}",
     )
 
@@ -156,14 +180,20 @@ def apply_config(
     values: dict[str, Any],
     confirm: Confirm,
     log: Callable[[str], None] | None = None,
+    merge_env: bool = False,
 ) -> WriteReport:
     """Preview, back up and write a Lutris config after explicit confirmation."""
-    return apply_changes([propose_change(entry, values)], confirm=confirm, log=log)
+    return apply_changes(
+        [propose_change(entry, values, merge_env=merge_env)],
+        confirm=confirm, log=log,
+    )
 
 
-def dry_run(entry: LutrisConfigEntry, values: dict[str, Any]) -> str:
+def dry_run(
+    entry: LutrisConfigEntry, values: dict[str, Any], merge_env: bool = False
+) -> str:
     """Return the config diff without writing anything."""
-    return preview_changes([propose_change(entry, values)])
+    return preview_changes([propose_change(entry, values, merge_env=merge_env)])
 
 
 def parse_edits(values: Sequence[str]) -> dict[str, Any]:

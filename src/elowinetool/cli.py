@@ -22,7 +22,7 @@ from .fixes import (
     save_recipe,
     scan_fixes_dir,
 )
-from .config_bridge import backup_file, preview_changes
+from .config_bridge import backup_if_exists, preview_changes
 from .config_profiles import (
     create_profile,
     export_profile,
@@ -685,7 +685,7 @@ def cmd_known_configs(args: argparse.Namespace, ctx: Context) -> None:
         if not confirm_changes(args, preview):
             return
         result = import_known_config(config, ctx.store, ctx.paths)
-        ctx.emit(result, f"Imported known config {config['id']}")
+        ctx.emit(result, f"Imported known config {result['id']}")
         return
 
     config = ctx.store.get_known_config(args.id)
@@ -707,11 +707,12 @@ def cmd_known_configs(args: argparse.Namespace, ctx: Context) -> None:
             return
         if not confirm_changes(args, preview):
             return
-        backup = backup_file(ctx.paths.state_file)
+        backup = backup_if_exists(ctx.paths.state_file)
         ctx.store.remove_known_config(args.id)
+        detail = f"state backup: {backup.name}" if backup else "no prior state file to back up"
         ctx.emit(
-            {"removed": args.id, "backup": str(backup)},
-            f"Removed known config {args.id}; state backup: {backup.name}",
+            {"removed": args.id, "backup": str(backup) if backup else None},
+            f"Removed known config {args.id}; {detail}",
         )
         return
 
@@ -731,6 +732,8 @@ def cmd_known_configs(args: argparse.Namespace, ctx: Context) -> None:
             "No known config changes to apply",
         )
         return
+    if config.get("launcher") == "steam" and steam_is_running():
+        raise EWTError("Steam is running; fully exit Steam before applying Steam known configs")
     if not confirm_changes(args, preview):
         return
     report = apply_known_config(config, changes, confirm=lambda _: True)
@@ -925,7 +928,8 @@ def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
         if args.dry_run:
             ctx.emit({"appid": appid, "preview": preview}, preview)
             return
-        confirm_changes(args, preview)
+        if not confirm_changes(args, preview):
+            return
         report = apply_steam_options(appid, args.options, confirm=lambda _: True)
         ctx.emit(
             {
@@ -1153,7 +1157,8 @@ def cmd_protontricks(args: argparse.Namespace, ctx: Context) -> None:
                 preview,
             )
             return
-        confirm_changes(args, preview)
+        if not confirm_changes(args, preview):
+            return
         proc = apply_protontricks_verbs(game, verbs, ctx.tools)
         output = (proc.stdout or "") + (proc.stderr or "")
         ctx.emit(
@@ -1173,7 +1178,8 @@ def cmd_protontricks(args: argparse.Namespace, ctx: Context) -> None:
             preview,
         )
         return
-    confirm_changes(args, preview)
+    if not confirm_changes(args, preview):
+        return
     runner = ctx.runner(args.runner, game=game)
     launch_game = dict(
         game,
@@ -1301,7 +1307,8 @@ def cmd_lutris(args: argparse.Namespace, ctx: Context) -> None:
     if args.dry_run:
         ctx.emit({"config_file": info["config_file"], "preview": preview}, preview)
         return
-    confirm_changes(args, preview)
+    if not confirm_changes(args, preview):
+        return
     report = apply_lutris_config(entry, values, confirm=lambda _: True)
     ctx.emit(
         {

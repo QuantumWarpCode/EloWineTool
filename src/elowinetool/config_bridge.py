@@ -84,6 +84,11 @@ def backup_file(path: Path) -> Path:
     return target
 
 
+def backup_if_exists(path: Path) -> Path | None:
+    """Back up a file only when it already exists."""
+    return backup_file(path) if path.is_file() else None
+
+
 def apply_changes(
     changes: Iterable[FileChange],
     confirm: Confirm | None = None,
