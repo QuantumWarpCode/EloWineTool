@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import shutil
 import sqlite3
@@ -21,12 +22,14 @@ from elowinetool.cli import (  # noqa: E402
     build_parser,
     cmd_backup,
     cmd_drives,
+    cmd_runners,
     cmd_games,
     cmd_protontricks,
     cmd_lutris,
     cmd_prefixes,
     cmd_profiles,
     cmd_programs,
+    cmd_scripts,
 )
 from elowinetool.config_bridge import FileChange, apply_changes, preview_changes  # noqa: E402
 from elowinetool.config_profiles import (  # noqa: E402
@@ -65,9 +68,17 @@ from elowinetool.fixes import (  # noqa: E402
     scan_fixes_dir,
 )
 from elowinetool.game_editor import is_steam_game, relevant_game_fields  # noqa: E402
+from elowinetool.installer_metadata import (  # noqa: E402
+    game_record_from_view,
+    inspect_script,
+    parse_lutris_installer_text,
+    parse_pol_script_text,
+    summarize_install_scripts,
+)
 from elowinetool.game_fields import (  # noqa: E402
     build_game_changes,
     game_config_values,
+    parse_controller,
     parse_env_text,
     parse_game_edits,
 )
@@ -82,22 +93,29 @@ try:  # PyGObject is GUI-only; the CLI test suite must run without it.
     from elowinetool.gui import (  # noqa: E402
         PLANNED_GUI_SLOTS,
         game_row,
-        planned_slot_note,
     )
 except ImportError as exc:  # pragma: no cover - depends on the host
     game_row = None  # type: ignore[assignment]
     PLANNED_GUI_SLOTS = {}  # type: ignore[assignment]
-    planned_slot_note = None  # type: ignore[assignment]
     GUI_IMPORT_ERROR = str(exc)
 else:
     GUI_IMPORT_ERROR = ""
 from elowinetool.launcher import (  # noqa: E402
     build_game_command,
+    describe_controller_handoff,
     expected_steam_launch_options,
     runner_env,
 )
 from elowinetool.launcher_config import describe_view, views as launcher_config_views  # noqa: E402
-from elowinetool.launchers import _lutris_records, clear_launcher_caches, detect_launchers, import_launchers  # noqa: E402
+from elowinetool.launchers import (  # noqa: E402
+    LAUNCHERS,
+    METADATA_LAUNCHERS,
+    _lutris_records,
+    clear_launcher_caches,
+    detect_launchers,
+    import_launchers,
+    launch_launcher,
+)
 from elowinetool.lutris_config import (  # noqa: E402
     apply_config as apply_lutris_config,
     describe as describe_lutris_config,
@@ -115,6 +133,20 @@ from elowinetool.performance_profiles import (  # noqa: E402
     save_profile as save_performance_profile,
 )
 from elowinetool.paths import Paths, _migrate_legacy  # noqa: E402
+from elowinetool.runner_availability import (  # noqa: E402
+    RELEASE_SOURCES,
+    AvailabilityReport,
+    ReleaseInfo,
+    SourceStatus,
+    catalog_releases,
+    check_installed,
+    compare_installed,
+    describe_availability,
+    fetch_releases,
+    parse_github_tags,
+    parse_winehq_rss,
+    validate_sources,
+)
 from elowinetool.prefix_fields import (  # noqa: E402
     build_prefix_changes,
     parse_prefix_edits,
@@ -305,6 +337,31 @@ class TestGameConfigFields(unittest.TestCase):
         with self.assertRaisesRegex(EWTError, "JSON object"):
             parse_game_edits(["wrappers=[1]"])
 
+    def test_controller_metadata_round_trip_and_validation(self):
+        game = make_game("Game", exe="/game.exe", controller={
+            "profile": "DualSense community",
+            "backend": "steam-input",
+            "notes": "Configure in Steam Input",
+        })
+        values = game_config_values(game)
+        self.assertEqual(values["controller_profile"], "DualSense community")
+        self.assertEqual(values["controller_backend"], "steam-input")
+        self.assertEqual(values["controller_notes"], "Configure in Steam Input")
+        self.assertEqual(build_game_changes(values, game)["controller"], game["controller"])
+
+        self.assertEqual(parse_controller({"backend": "default"}), {})
+        self.assertEqual(
+            parse_game_edits(["controller=Use Xbox layout"])["controller"],
+            {"notes": "Use Xbox layout"},
+        )
+        with self.assertRaisesRegex(EWTError, "backend"):
+            parse_game_edits(['controller={"backend":"joystick"}'])
+
+        values["controller_profile"] = ""
+        values["controller_backend"] = "default"
+        values["controller_notes"] = ""
+        self.assertIsNone(build_game_changes(values, game)["controller"])
+
     def test_gui_values_round_trip_all_config_fields(self):
         game = make_game(
             "Game",
@@ -323,6 +380,7 @@ class TestGameConfigFields(unittest.TestCase):
             cover="/cover.png",
             source="lutris",
             notes="Handoff entry",
+            controller={"profile": "Community profile", "backend": "gamescope"},
         )
         values = game_config_values(game)
         self.assertIs(values["protontricks"], True)
@@ -353,6 +411,7 @@ class TestGameConfigFields(unittest.TestCase):
         self.assertEqual(changes["cover"], "/cover.png")
         self.assertEqual(changes["source"], "lutris")
         self.assertEqual(changes["notes"], "Handoff entry")
+        self.assertEqual(changes["controller"], game["controller"])
 
     def test_gui_global_wrapper_setting_removes_only_that_override(self):
         game = make_game("Game", exe="/game.exe", wrappers={"gamescope": True, "mangohud": False})
@@ -403,6 +462,11 @@ class TestGameEditorFields(unittest.TestCase):
         self.assertIn("launch_command", relevant_game_fields(
             {"launch_command": ["lutris", "rungameid", "7"]}, "wine"
         ))
+
+    def test_controller_field_tracks_gamescope_relevance(self):
+        self.assertIn("controller", relevant_game_fields({}, "wine"))
+        self.assertIn("controller", relevant_game_fields({"steam_appid": "221640"}, "steam"))
+        self.assertNotIn("controller", relevant_game_fields({}, "waydroid"))
 
 
 class TestPathsMigration(unittest.TestCase):
@@ -819,6 +883,31 @@ class TestLauncher(unittest.TestCase):
         self.assertEqual(argv[2:], ["-windowed"])
         self.assertEqual(env["WINEDEBUG"], "-all")
         self.assertEqual(cwd, str(self.exe.parent))
+
+    def test_controller_metadata_is_advisory_only(self):
+        base = {"name": "Game", "exe": str(self.exe), "args": "", "env": {}}
+        decorated = dict(base, controller={
+            "profile": "DualSense community",
+            "backend": "steam-input",
+            "notes": "Set up in Steam Input",
+        })
+        self.assertEqual(
+            build_game_command(base, self.wine, None, self.settings, self.tools),
+            build_game_command(decorated, self.wine, None, self.settings, self.tools),
+        )
+        summary = describe_controller_handoff(
+            decorated, self.settings, "gamescope -f %command% --windowed",
+        )
+        self.assertTrue(summary["read_only"])
+        self.assertEqual(summary["profile"], "DualSense community")
+        self.assertEqual(summary["backend"], "steam-input")
+        self.assertFalse(summary["gamescope_enabled"])
+        self.assertEqual(summary["steam_launch_options"], "--windowed")
+
+    def test_metadata_only_game_cannot_be_launched(self):
+        game = make_game("Installer notes", metadata_only=True)
+        with self.assertRaisesRegex(EWTError, "metadata-only"):
+            build_game_command(game, self.wine, None, self.settings, self.tools)
 
     def test_proton_command_and_env(self):
         game = {"name": "Game", "exe": str(self.exe), "args": "", "steam_appid": "123", "env": {}}
@@ -1885,6 +1974,61 @@ class TestLauncherDetection(unittest.TestCase):
             self.assertEqual(nfs.path, game_dir)
             self.assertNotIn("lutris-game-ea-app-1", by_id)
 
+    def test_native_storefronts_are_metadata_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = {}
+            for candidate in {
+                candidate
+                for _id, _name, _kind, candidates in METADATA_LAUNCHERS
+                for candidate in candidates
+            }:
+                path = root / candidate
+                path.write_text("#!/bin/sh\n", encoding="utf-8")
+            for launcher_id, _name, _kind, candidates in METADATA_LAUNCHERS:
+                tools[candidates[0]] = str(root / candidates[0])
+
+            with patch("elowinetool.launchers.Path.home", return_value=root), patch(
+                "elowinetool.launchers.shutil.which", side_effect=lambda name: None
+            ):
+                entries = detect_launchers(tools)
+
+            by_id = {entry.id: entry for entry in entries}
+            self.assertEqual(len(by_id), len(METADATA_LAUNCHERS))
+            for launcher_id, _name, kind, _candidates in METADATA_LAUNCHERS:
+                entry = by_id[f"storefront-{launcher_id}"]
+                self.assertTrue(entry.metadata_only)
+                self.assertEqual(entry.kind, kind)
+                self.assertEqual(entry.source, "metadata")
+                self.assertEqual(entry.command, [])
+                self.assertIn("Metadata only", entry.command_text)
+                self.assertNotIn(launcher_id, LAUNCHERS)
+            with self.assertRaisesRegex(EWTError, "metadata-only"):
+                launch_launcher(by_id["storefront-gog-galaxy"])
+
+    def test_lutris_client_suppresses_native_metadata_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lutris = root / "lutris"
+            ea_app = root / "ea-app"
+            for path in (lutris, ea_app):
+                path.write_text("#!/bin/sh\n", encoding="utf-8")
+            tools = {"lutris": str(lutris), "ea-app": str(ea_app)}
+            record = {
+                "id": 1, "name": "EA App", "slug": "ea-app", "runner": "wine",
+                "prefix": None, "config_file": str(root / "ea.yml"),
+            }
+            with patch(
+                "elowinetool.launchers._lutris_records", return_value=[record]
+            ), patch(
+                "elowinetool.launchers.shutil.which", side_effect=lambda name: None
+            ):
+                entries = detect_launchers(tools)
+
+            by_id = {entry.id: entry for entry in entries}
+            self.assertIn("lutris-ea-app", by_id)
+            self.assertNotIn("storefront-ea-app", by_id)
+
 
 class TestMinecraftDetection(unittest.TestCase):
     def setUp(self):
@@ -2544,22 +2688,11 @@ class TestSteamConfigBridge(unittest.TestCase):
 
 
 class TestPlannedGuiSlots(unittest.TestCase):
-    """The GUI reserves labelled, inert slots for the PLAN.md roadmap."""
+    """All implemented roadmap features have live controls, not inert slots."""
 
-    @unittest.skipIf(not PLANNED_GUI_SLOTS, GUI_IMPORT_ERROR or "GUI unavailable")
-    def test_every_roadmap_slot_is_documented(self):
-        expected = {"controller"}
-        self.assertEqual(set(PLANNED_GUI_SLOTS), expected)
-        for key, info in PLANNED_GUI_SLOTS.items():
-            with self.subTest(slot=key):
-                self.assertIn("Tier", info["plan"])
-                self.assertTrue(info["title"])
-                self.assertTrue(info["description"])
-
-    @unittest.skipIf(not PLANNED_GUI_SLOTS, GUI_IMPORT_ERROR or "GUI unavailable")
-    def test_slot_note_identifies_the_plan_item(self):
-        self.assertIn("Tier 3 item 14", planned_slot_note("controller"))
-        self.assertIn("Controller profile handoff", planned_slot_note("controller"))
+    @unittest.skipIf(bool(GUI_IMPORT_ERROR), GUI_IMPORT_ERROR or "GUI unavailable")
+    def test_no_roadmap_slots_remain(self):
+        self.assertEqual(PLANNED_GUI_SLOTS, {})
 
 
 class TestPrefixHealth(unittest.TestCase):
@@ -3441,6 +3574,272 @@ class TestUpdater(unittest.TestCase):
             self.assertIn(f"TryExec={root}/bin/ewt", entry)
             self.assertTrue((root / "icons/hicolor/scalable/apps/elowinetool.svg").is_file())
             self.assertIn("Installing EloWineTool 9.8.7 with pipx", logs)
+
+
+class TestInstallerMetadata(unittest.TestCase):
+    """Installer scripts are inspected as metadata and never executed."""
+
+    LUTRIS_TEXT = """name: Test Game
+game_slug: test-game
+version: Installer
+slug: test-game-installer
+runner: wine
+script:
+  game:
+    exe: $GAMEDIR/drive_c/game/Game.exe
+    prefix: $GAMEDIR
+  files:
+  - installer: "N/A:Select the setup file"
+  - https://example.invalid/setup.exe
+  installer:
+  - task:
+      name: wineexec
+  - write_file:
+      path: note.txt
+  require-binaries: wine
+"""
+
+    POL_TEXT = """#!/usr/bin/env playonlinux-bash
+# Date: 2020-01-01
+# Author: Script Author
+PREFIX="TestPrefix"
+TITLE="Test Game"
+WINEVERSION="9.0"
+EDITOR="Publisher"
+GAME_URL="example.com"
+AUTHOR="Script Author"
+POL_SetupWindow_SetID 3251
+POL_SetupWindow_presentation "$TITLE" "$EDITOR" "$GAME_URL" "$AUTHOR" "$PREFIX"
+POL_Download "https://example.invalid/payload.exe"
+POL_Wine start /unix setup.exe
+"""
+
+    def test_lutris_installer_metadata_is_parsed(self):
+        view = parse_lutris_installer_text(self.LUTRIS_TEXT)
+        self.assertTrue(view.wrapped)
+        self.assertEqual(view.name, "Test Game")
+        self.assertEqual(view.game_slug, "test-game")
+        self.assertEqual(view.runner, "wine")
+        self.assertIn("exe", view.game_fields)
+        self.assertIn("prefix", view.game_fields)
+        self.assertEqual(view.installer_step_counts, {"task": 1, "write_file": 1})
+        self.assertEqual(view.requirements["require-binaries"], "wine")
+        kinds = [item["kind"] for item in view.file_summary]
+        self.assertIn("user-provided", kinds)
+        self.assertIn("url", kinds)
+
+    def test_malformed_lutris_yaml_is_reported_as_a_warning(self):
+        view = parse_lutris_installer_text("name: [unclosed")
+        self.assertTrue(view.warnings)
+        self.assertEqual(view.name, "")
+
+    def test_pol_script_is_parsed_lexically_with_risk_flags(self):
+        view = parse_pol_script_text(self.POL_TEXT)
+        self.assertEqual(view.title, "Test Game")
+        self.assertEqual(view.prefix, "TestPrefix")
+        self.assertEqual(view.wine_version, "9.0")
+        self.assertEqual(view.publisher, "Publisher")
+        self.assertEqual(view.script_id, "3251")
+        self.assertEqual(view.header["Author"], "Script Author")
+        self.assertIn("download command", view.risk_flags)
+        self.assertIn("wine execution", view.risk_flags)
+
+    def test_inspection_and_import_do_not_execute_or_modify_scripts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "test-game.yml"
+            script.write_text(self.LUTRIS_TEXT, encoding="utf-8")
+            before = (script.read_bytes(), script.stat().st_mtime_ns)
+
+            with patch("subprocess.Popen") as popen, patch(
+                "urllib.request.urlopen"
+            ) as urlopen:
+                view = inspect_script(script)
+                record = game_record_from_view(view)
+                summary = summarize_install_scripts([view])
+
+            popen.assert_not_called()
+            urlopen.assert_not_called()
+            self.assertEqual((script.read_bytes(), script.stat().st_mtime_ns), before)
+            self.assertTrue(record["metadata_only"])
+            self.assertFalse(record.get("exe"))
+            self.assertIn("Metadata-only", record["notes"])
+            self.assertTrue(summary["read_only"])
+
+    def test_cli_import_previews_then_saves_inert_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            store = Store(paths)
+            script = root / "test-game.yml"
+            script.write_text(self.LUTRIS_TEXT, encoding="utf-8")
+            emitted: list[Any] = []
+            ctx = SimpleNamespace(store=store, emit=lambda data, _: emitted.append(data))
+            args = SimpleNamespace(
+                action="import", paths=[str(script)], kind="auto",
+                dry_run=False, yes=False,
+            )
+            cmd_scripts(args, ctx)
+            self.assertEqual(store.games(), {})
+            self.assertEqual(emitted[-1]["would_import"], 1)
+
+            args.yes = True
+            cmd_scripts(args, ctx)
+            self.assertEqual(len(store.games()), 1)
+            game = next(iter(store.games().values()))
+            self.assertTrue(game["metadata_only"])
+            self.assertEqual(game["source"], "lutris-installer")
+
+
+class TestRunnerAvailability(unittest.TestCase):
+    """Upstream availability checks are read-only and degrade gracefully."""
+
+    GE_SOURCE = RELEASE_SOURCES[1]
+
+    def test_curated_sources_are_metadata_only(self):
+        validate_sources()
+        for source in RELEASE_SOURCES:
+            with self.subTest(source=source.key):
+                self.assertTrue(source.url.startswith("https://"))
+                self.assertIn(source.parser, {"github_tags", "winehq_rss"})
+                self.assertNotIn("/releases/download/", source.url)
+
+    def test_pure_release_parsers(self):
+        tags = json.dumps([
+            {"name": "GE-Proton11-14", "html_url": "https://github.example/tag/11-14"},
+            {"name": "GE-Proton11-14-rc1", "html_url": "https://github.example/tag/rc"},
+            {"name": "unrelated"},
+        ]).encode()
+        releases = parse_github_tags(tags, self.GE_SOURCE)
+        self.assertEqual([item.version for item in releases], ["11-14"])
+        self.assertTrue(
+            releases[0].release_url.startswith(
+                "https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/"
+            )
+        )
+
+        rss = b"""<?xml version="1.0"?>
+        <rss><channel>
+          <item><title>Wine 11.0 Released</title><link>https://www.winehq.org/announce/11.0</link></item>
+          <item><title>Vkd3d 2.2 Released</title><link>https://www.winehq.org/announce/vkd3d</link></item>
+        </channel></rss>"""
+        releases = parse_winehq_rss(rss, RELEASE_SOURCES[0])
+        self.assertEqual([item.version for item in releases], ["11.0"])
+
+    def test_fetch_reports_offline_sources_without_raising(self):
+        def opener(url: str, timeout: float) -> bytes:
+            if "proton-ge-custom" in url:
+                return json.dumps([
+                    {"name": "GE-Proton11-14", "html_url": "https://github.example/tag"}
+                ]).encode()
+            raise OSError("offline")
+
+        report = fetch_releases(RELEASE_SOURCES[:2], opener=opener, timeout=1)
+        self.assertEqual([source.ok for source in report.sources], [False, True])
+        self.assertEqual(len(report.releases), 1)
+
+    def test_compare_installed_detects_updates_and_preserves_variants(self):
+        report = AvailabilityReport(
+            checked_at="2026-11-28T00:00:00+00:00",
+            sources=(
+                SourceStatus("proton-ge", "GE-Proton", True),
+                SourceStatus("wine", "Wine", True),
+            ),
+            releases=(
+                ReleaseInfo(
+                    source=self.GE_SOURCE.source_id, runner_type="proton-ge",
+                    version="11-14", tag="GE-Proton11-14",
+                ),
+                ReleaseInfo(
+                    source="winehq", runner_type="wine", version="11.23",
+                    tag="Wine 11.23 Released",
+                ),
+                ReleaseInfo(
+                    source="github:wine-ge-custom", runner_type="wine-ge",
+                    version="8-26", tag="GE-Proton8-26",
+                ),
+            ),
+        )
+        installed = [
+            Runner(
+                id="ge-old", name="GE-Proton11-13", type="proton-ge",
+                binary=Path("/bin/true"), version="1795427215-GE-Proton11-13",
+            ),
+            Runner(
+                id="ge-current", name="GE-Proton11-14", type="proton-ge",
+                binary=Path("/bin/true"), version="GE-Proton11-14",
+            ),
+            Runner(
+                id="official-proton", name="Proton 11.0", type="proton",
+                binary=Path("/bin/true"), version="11.0",
+            ),
+            Runner(
+                id="wine-ge-proton8-26", name="Wine-GE proton8-26", type="wine-ge",
+                binary=Path("/bin/true"),
+                version="wine-8.0-3001-g39021e609a2 (Staging)",
+            ),
+            Runner(
+                id="wine-system", name="Wine (system)", type="wine",
+                binary=Path("/bin/true"), version="wine-11.0",
+            ),
+            Runner(
+                id="wine-staging-kron4ek", name="Kron4ek Wine 11.0", type="wine",
+                binary=Path("/bin/true"), version="11.0",
+            ),
+        ]
+        comparisons = {
+            item.runner_id: item.status for item in compare_installed(report, installed)
+        }
+        self.assertEqual(comparisons["ge-old"], "update-available")
+        self.assertEqual(comparisons["ge-current"], "current")
+        self.assertEqual(comparisons["wine-ge-proton8-26"], "current")
+        self.assertEqual(comparisons["wine-system"], "update-available")
+        self.assertNotIn("official-proton", comparisons)
+        self.assertNotIn("wine-staging-kron4ek", comparisons)
+
+    def test_catalog_report_is_offline_and_path_free(self):
+        report = catalog_releases()
+        self.assertTrue(report.offline)
+        text = json.dumps(report.to_dict())
+        self.assertNotIn("/home/", text)
+        self.assertNotIn(str(Path.home()), text)
+        checked, comparisons = check_installed([], offline=True)
+        self.assertTrue(checked.offline)
+        self.assertIn("Read-only check", describe_availability(checked, comparisons))
+
+    def test_cli_available_is_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            settings = Settings(paths)
+            discovery = Discovery(settings, paths)
+            before = {item.relative_to(root): item.stat().st_mtime_ns for item in root.rglob("*")}
+            emitted: list[Any] = []
+            ctx = SimpleNamespace(
+                settings=settings, discovery=discovery,
+                emit=lambda data, _: emitted.append(data),
+            )
+            args = SimpleNamespace(
+                action="available", offline=True, type=None, timeout=15.0,
+            )
+            cmd_runners(args, ctx)
+            after = {item.relative_to(root): item.stat().st_mtime_ns for item in root.rglob("*")}
+            self.assertEqual(before, after)
+            self.assertTrue(emitted[-1]["read_only"])
+            self.assertIn("report", emitted[-1])
+
+    def test_parser_accepts_new_read_only_commands(self):
+        parser = build_parser()
+        self.assertEqual(
+            parser.parse_args(["runners", "available", "--offline"]).action, "available",
+        )
+        self.assertEqual(
+            parser.parse_args(["scripts", "inspect", "game.yml"]).action, "inspect",
+        )
+        self.assertEqual(
+            parser.parse_args(["scripts", "import", "game.pol", "--dry-run"]).dry_run,
+            True,
+        )
 
 
 if __name__ == "__main__":

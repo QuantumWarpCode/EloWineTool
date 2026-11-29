@@ -10,6 +10,10 @@ from .utils import EWTError
 
 
 WRAPPER_KEYS = ("gamemode", "gamescope", "mangohud")
+# Controller metadata is advisory only: it documents an external Steam Input
+# profile or Gamescope setup. It never changes argv, env, or Steam config.
+CONTROLLER_BACKENDS = ("steam-input", "gamescope", "manual")
+_CONTROLLER_FIELDS = ("profile", "backend", "notes")
 STRING_FIELDS = (
     "prefix_id",
     "steam_appid",
@@ -68,6 +72,25 @@ def parse_env(value: Any) -> dict[str, str]:
     return {str(key): str(item) for key, item in _require_object(value, "env").items()}
 
 
+def parse_controller(value: Any) -> dict[str, str]:
+    """Normalize advisory controller metadata without interpreting it."""
+    parsed: dict[str, str] = {}
+    for key, raw in _require_object(value, "controller").items():
+        field = str(key)
+        if field not in _CONTROLLER_FIELDS:
+            raise EWTError(f"Unknown controller field {field!r}")
+        text = str(raw or "").strip()
+        if field == "backend":
+            if text == "default":
+                continue
+            if text and text not in CONTROLLER_BACKENDS:
+                choices = ", ".join(CONTROLLER_BACKENDS)
+                raise EWTError(f"controller.backend must be one of: {choices}")
+        if text:
+            parsed[field] = text
+    return parsed
+
+
 def parse_launch_command(value: Any) -> list[str]:
     if isinstance(value, str):
         text = value.strip()
@@ -92,6 +115,15 @@ def parse_edit_value(key: str, value: Any) -> Any:
         return parse_wrappers(parsed) if key == "wrappers" else parse_env(parsed)
     if key == "launch_command":
         return parse_launch_command(value)
+    if key == "controller":
+        if isinstance(value, dict):
+            return parse_controller(value)
+        text = str(value or "").strip()
+        if not text:
+            return {}
+        if text.startswith("{"):
+            return parse_controller(_parse_object(text, key))
+        return parse_controller({"notes": text})
     return value
 
 
@@ -151,6 +183,9 @@ def _command_text(value: Any) -> str:
 def game_config_values(game: dict[str, Any] | None = None) -> dict[str, Any]:
     """Convert a game record into values for the GUI's config widgets."""
     game = game or {}
+    controller = game.get("controller")
+    controller = controller if isinstance(controller, dict) else {}
+    backend = str(controller.get("backend") or "")
     values: dict[str, Any] = {
         "prefix_id": str(game.get("prefix_id") or ""),
         "launch_via_steam": _as_bool(game.get("launch_via_steam")),
@@ -168,6 +203,9 @@ def game_config_values(game: dict[str, Any] | None = None) -> dict[str, Any]:
         "cover": str(game.get("cover") or game.get("cover_path") or ""),
         "source": str(game.get("source") or "manual"),
         "notes": str(game.get("notes") or ""),
+        "controller_profile": str(controller.get("profile") or ""),
+        "controller_backend": backend if backend in CONTROLLER_BACKENDS else "default",
+        "controller_notes": str(controller.get("notes") or ""),
     }
     for name in WRAPPER_KEYS:
         values[f"wrapper_{name}"] = wrapper_setting(game, name)
@@ -196,6 +234,11 @@ def build_game_changes(
     changes["cover_path"] = None
     changes["source"] = _optional(values.get("source")) or "manual"
     changes["notes"] = str(values.get("notes") or "")
+    changes["controller"] = parse_controller({
+        "profile": str(values.get("controller_profile") or ""),
+        "backend": str(values.get("controller_backend") or ""),
+        "notes": str(values.get("controller_notes") or ""),
+    }) or None
 
     wrappers = dict((game or {}).get("wrappers") or {})
     for name in WRAPPER_KEYS:

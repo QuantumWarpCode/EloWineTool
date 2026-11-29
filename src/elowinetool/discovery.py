@@ -129,7 +129,8 @@ class Discovery:
                 result.setdefault("lepton", str(runner.binary))
         return result
 
-    def scan(self) -> list[Runner]:
+    def collect_installed(self) -> list[Runner]:
+        """Collect installed runners without merging the catalog or writing anything."""
         runners: list[Runner] = []
         seen: set[str] = set()
         seen_paths: set[str] = set()
@@ -162,8 +163,10 @@ class Discovery:
             add(runner)
         for runner in self._browser_runners():
             add(runner)
+        return runners
 
-        runners = merge_catalog(runners)
+    def scan(self) -> list[Runner]:
+        runners = merge_catalog(self.collect_installed())
         disabled = set(self.settings.get("disabled_runners", []) or [])
         for runner in runners:
             runner.enabled = runner.installed and runner.id not in disabled

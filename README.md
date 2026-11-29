@@ -2,7 +2,7 @@
 
 A universal Linux game launcher that collects the games you already own in one CLI and GTK GUI. It discovers the runners and fixes installed on your system, imports game metadata from Steam and other launchers, and launches each title with the right Wine/Proton/emulator command.
 
-**Important scope:** EloWineTool does **not** install games, Wine, Proton, emulators, ROMs or APKs. It finds what is already installed and drives it. Runners shown as `uninstalled` in the catalog are reference entries only until you install them with your package manager, Steam, Bottles, ProtonUp-Qt, etc.
+**Important scope:** EloWineTool does **not** install games, Wine, Proton, emulators, ROMs or APKs. It finds what is already installed and drives it. Upstream release checks and installer-script inspection are strictly read-only metadata operations; they never download payloads, execute scripts, or change external configs. Runners shown as `uninstalled` in the catalog are reference entries only until you install them with your package manager, Steam, Bottles, ProtonUp-Qt, etc.
 
 ## Features
 
@@ -18,6 +18,10 @@ A universal Linux game launcher that collects the games you already own in one C
 - Steam Launch Options reader/editor with a preview, timestamped backup and explicit confirmation; Steam games still launch through Steam.
 - Lutris config bridge that can inspect and update Wine/Proton version, prefix, environment and DXVK/VKD3D/FSync settings with a preview, backup and explicit confirmation.
 - Read-only configuration views for Bottles, Heroic, itch.io and Lutris.
+- Metadata-only detection of GOG Galaxy, Epic Games Launcher, EA App and Ubisoft Connect as storefront clients; they are never used as runners.
+- Per-game controller profile notes with read-only Steam Input/Gamescope handoff summaries; no new remapper is bundled.
+- Read-only Lutris installer and PlayOnLinux script inspection, with optional import of inert metadata notes into the library. Scripts are never executed or downloaded.
+- Read-only upstream runner availability checks from curated metadata sources or the bundled catalog; no downloads, installs or removals.
 - Local cover cache: Steam library art, Lutris/EA App art, Heroic images, Minecraft box art from TheGamesDB, and APK splash screens.
 - Self-update from GitHub in Settings; reinstalls the pipx package and refreshes the desktop entry.
 
@@ -54,7 +58,7 @@ Install only what you actually need:
 - Emulators/players: RetroArch + libretro cores, Dolphin, PPSSPP, ScummVM, DOSBox, Ruffle, Chromium
 - Android: Waydroid; `libndk` for arm64-only APKs on x86_64
 - Wrappers/helpers: gamemode, gamescope, MangoHud, vkBasalt, `umu-run`
-- Launchers/metadata sources: Steam, Lutris, Bottles, Heroic, itch.io
+- Launchers/metadata sources: Steam, Lutris, Bottles, Heroic, itch.io, GOG Galaxy, Epic Games Launcher, EA App, Ubisoft Connect
 - Minecraft: official Java launcher, Prism/MultiMC/PolyMC, BedrockOnLinux, mcpelauncher, or Wine/Bottles Bedrock installs
 
 EloWineTool will still run without these; it simply has fewer runners to offer.
@@ -162,18 +166,19 @@ ewt --json games list
 
 | Area | Examples |
 | --- | --- |
-| Runners | `ewt runners list`, `ewt runners list --installed-only`, `ewt runners list --uninstalled`, `ewt runners info proton-experimental`, `ewt runners refresh`, `ewt runners tools`, `ewt runners enable <id>`, `ewt runners disable <id>` |
+| Runners | `ewt runners list`, `ewt runners list --installed-only`, `ewt runners list --uninstalled`, `ewt runners info proton-experimental`, `ewt runners refresh`, `ewt runners tools`, `ewt runners available`, `ewt runners available --offline`, `ewt runners enable <id>`, `ewt runners disable <id>` |
 | Prefixes | `ewt prefixes list`, `ewt prefixes create "Test prefix" --runner wine-system --arch win64`, `ewt prefixes config <id>`, `ewt prefixes config <id> windows_version=win10 dxvk=true`, `ewt prefixes health <id>`, `ewt prefixes winecfg <id>`, `ewt prefixes regedit <id>`, `ewt prefixes repair <id>`, `ewt prefixes delete <id>` |
 | Winetricks | `ewt verbs list --search d3dx9`, `ewt verbs save "DX 9" d3dx9 dxvk`, `ewt verbs sets`, `ewt verbs apply <prefix-id> --set <set-id> --dry-run`, `ewt prefixes winetricks <prefix-id> vcrun2022 --dry-run` |
 | Templates | `ewt templates list`, `ewt templates save "My profile" --from <prefix-id> --set <set-id>`, `ewt templates info <id>`, `ewt templates apply <prefix-id> <template-id> --dry-run`, `ewt templates clone <prefix-id> "Copy" --dry-run`, `ewt templates remove <id>` |
 | Prefix EXE | `ewt prefixes run <prefix-id> /path/game.exe --args=--windowed --dry-run`, `ewt prefixes run <prefix-id> /path/game.exe --no-wait`, `ewt prefixes shortcut <prefix-id> /path/game.exe --name "My Game"` |
-| Games | `ewt games list`, `ewt games add "My Game" --exe /path/game.exe --runner wine-system`, `ewt games edit <id> protontricks=true`, `ewt games info <id>`, `ewt games remove <id>` |
+| Games | `ewt games list`, `ewt games add "My Game" --exe /path/game.exe --runner wine-system`, `ewt games edit <id> protontricks=true`, `ewt games edit <id> 'controller={"backend":"steam-input","notes":"Use community profile"}'`, `ewt games controller <id>`, `ewt games info <id>`, `ewt games remove <id>` |
 | Protontricks | `ewt protontricks verbs <game-id> d3dx9 vcrun2022 --dry-run`, `ewt protontricks verbs <game-id> --set <set-id> --yes`, `ewt protontricks launch <game-id> --dry-run`, `ewt protontricks launch <game-id> --exe /path/game.exe --yes` |
 | Import/scan | `ewt games import-steam`, `ewt games import-launchers`, `ewt games import-minecraft`, `ewt games import-roms ~/ROMs`, `ewt games import-apks ~/Downloads`, `ewt games scan ~/Games/Wine` |
 | Launch | `ewt games launch <id> --dry-run`, `ewt games launch <id>`, `ewt games launch <id> --no-wait`, `ewt games desktop <id>` |
 | Steam options | `ewt games steam-launch-options <id>`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%' --dry-run`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%' --yes` |
 | Lutris config | `ewt lutris list`, `ewt lutris info <id>`, `ewt lutris edit <id> dxvk=false --dry-run`, `ewt lutris edit <id> wine_version=GE-Proton --yes` |
 | Launcher config | `ewt launchers config`, `ewt launchers config --launcher bottles`, `ewt --json launchers config --id "Test Bottle"` |
+| Installer metadata | `ewt scripts inspect ~/installers/game.yml`, `ewt scripts inspect ~/scripts/game.pol`, `ewt scripts import ~/installers/game.yml --dry-run`, `ewt scripts import ~/installers/game.yml --yes` |
 | Fixes | `ewt fixes scan`, `ewt fixes list`, `ewt fixes info <id>`, `ewt fixes edit <id>`, `ewt fixes review <id>`, `ewt fixes apply <id> --game <game-id>`, `ewt fixes suggest --prefix <id>`, `ewt fixes applied`, `ewt fixes revert` |
 | Programs | `ewt programs scan <prefix-id>`, `ewt programs add <prefix-id> <program-id> --dry-run`, `ewt programs shortcut <prefix-id> <program-id> --dry-run` |
 | Drives | `ewt drives list <prefix-id>`, `ewt drives add <prefix-id> D /path --dry-run`, `ewt drives remove <prefix-id> D --dry-run` |
@@ -191,25 +196,21 @@ External config writes to Steam, Lutris, prefix drive mappings, performance prof
 `ewt gui` opens these tabs:
 
 - **Home** — cover grid; double-click a cover to launch, or right-click it for a **Launch** / **Edit** menu.
-- **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. The edit dialog shows only settings relevant to the selected runner: Steam app IDs for Steam games, prefixes for Wine/Proton, RetroArch cores for RetroArch, Android fields for Waydroid/Lepton, and launcher handoffs for imported launcher entries. Steam Proton games also get a **Protontricks verbs** field directly in that dialog. Hidden fields keep their stored values.
-- **Launchers** — inventory of launcher apps/storefront clients with metadata import.
-- **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters.
+- **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. The edit dialog shows only settings relevant to the selected runner: Steam app IDs for Steam games, prefixes for Wine/Proton, RetroArch cores for RetroArch, Android fields for Waydroid/Lepton, and launcher handoffs for imported launcher entries. Steam Proton games also get a **Protontricks verbs** field directly in that dialog; Gamescope-relevant games get **Controller profile** notes. Hidden fields keep their stored values.
+- **Launchers** — inventory of launcher apps/storefront clients with metadata import. Native GOG Galaxy, Epic, EA App and Ubisoft Connect entries are marked **Metadata only** and cannot be launched here.
+- **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters, plus a read-only **Check available** action.
 - **Prefixes** — a **Prefixes** page with prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser**, **Run EXE** and **Shortcut** for managed prefixes, plus **Templates**, **Health** (read-only diagnostics), **Programs**, **Drives** and **Backup** sub-tabs.
-- **Config** — a **Lutris** page (game config inspector/editor), a **Launchers** page (read-only Bottles/Heroic/itch/Lutris config views) and a **Profiles** page for reusable performance presets.
+- **Config** — a **Lutris** page (game config inspector/editor), a **Launchers** page (read-only Bottles/Heroic/itch/Lutris config views), an **Installer metadata** page (read-only Lutris/PlayOnLinux script inspection) and a **Profiles** page for reusable performance presets.
 - **Fixes** — curated fix recipes, application history and a read-only **Suggest fixes** action.
 - **Settings** — all import actions, paths, wrapper preferences, **Edit Steam options**, **Sync Steam launch options**, portable config **Export/Import** and **Update from GitHub**.
 
 Steam must be fully exited before editing or syncing Launch Options; otherwise Steam can overwrite them when it closes. Lutris config edits and Steam writes show a diff and create a timestamped backup before they touch the original file.
 
-### Reserved GUI slots
+### Roadmap slots
 
-The layout still leaves one labelled, inert slot for the local feature roadmap, so a planned feature has a stable home without another redesign. The disabled control explains the plan item in its tooltip. Tier 1 items 2 and 5 and all of Tier 2 are now implemented and no longer have reserved slots.
+All Tier 1–3 features are implemented as live controls; no labelled, inert reservation slots remain. Controller profile metadata lives in the game edit dialog, installer inspection lives in **Config → Installer metadata**, and availability checks live in **Runners → Check available**.
 
-| Slot | Location | Planned feature |
-| --- | --- | --- |
-| Controller handoff | Game edit dialog | Controller profile notes for Steam Input/Gamescope (Tier 3 item 14) |
-
-Scope-expanding plan items (Lutris install scripts, PlayOnLinux online installers and runner downloaders) deliberately have no GUI slot; they still need an explicit scope decision before any interface is built.
+The scope-approved versions of Lutris install scripts, PlayOnLinux installers and runner updaters are metadata-only: they inspect or import notes, never execute scripts, download payloads, install software, or change launcher/runner-owned files. Actual installers and runner downloaders still require a separate, explicitly approved design.
 
 ### Prefix templates and arbitrary EXEs
 
@@ -245,14 +246,16 @@ Protontricks is not bundled or installed by EloWineTool. It is used only when `p
 
 In the game edit dialog, wrapper selectors use **Use global setting**, **Always on** and **Never**. **Use global setting** removes that game's override; **Always on** forces Gamescope even on a handoff. Steam games still need EloWineTool's Gamescope prefix in Steam's own Launch Options, because Steam launches its own process.
 
-`ewt games edit` now accepts typed values: `launch_via_steam=false` is stored as a boolean, while `env` and `wrappers` require JSON objects and `launch_command` accepts a JSON string list or a shell command.
+`ewt games edit` accepts typed values: `launch_via_steam=false` is stored as a boolean, `env` and `wrappers` require JSON objects, `launch_command` accepts a JSON string list or a shell command, and `controller` accepts a JSON object such as `{"backend":"steam-input","notes":"Use community profile"}` or a plain string treated as notes.
 
 ## Runner catalog
 
-The bundled catalog lives in `src/elowinetool/runner_catalog.json`. It is generated from locally cached Bottles component data plus public upstream release tags and is read at startup; EloWineTool does not download release lists while you use it.
+The bundled catalog lives in `src/elowinetool/runner_catalog.json`. It is generated from locally cached Bottles component data plus public upstream release tags and is read at startup. EloWineTool fetches release metadata only when you explicitly run `ewt runners available` or click **Runners → Check available**; it never downloads release archives during normal use.
 
 - Installed versions are selectable.
 - Catalog-only versions are shown as `uninstalled` and cannot be used until installed externally.
+- `ewt runners available --offline` compares installed runners to the bundled catalog without any network access.
+- The online check reports Wine, GE-Proton and Wine-GE metadata from curated official sources. One offline source does not fail the whole check, and nothing is written, downloaded, installed or removed.
 - **Show only recommended** keeps one sensible current build per family and hides older/nightly/RC/TKG builds. Steam's rolling Proton channels are kept as distinct current channels.
 
 Maintainers can regenerate the catalog with:
@@ -295,6 +298,25 @@ ewt launchers config --launcher lutris
 ```
 
 Bottles/Heroic/itch imports map to the underlying runner. Lutris games are handed back to Lutris with `lutris:rungameid/<id>` or `lutris:rungame/<slug>`. No duplicate EloWineTool prefix is created for those games. The **Config** tab can inspect a Lutris game's Wine/Proton version, prefix, environment and DXVK/VKD3D/FSync/ESync settings, and edit them with a preview, backup and confirmation. Games still launch through Lutris with whatever configuration is present at launch time.
+
+Native GOG Galaxy, Epic Games Launcher, EA App and Ubisoft Connect installs are detected as **Metadata only** entries. They are inventory sources, not runners: EloWineTool never launches them, never imports games from them directly, and leaves game management to the storefront itself. Lutris-owned copies keep their existing Lutris handoff entry instead of appearing twice.
+
+### Installer metadata (read-only)
+
+`ewt scripts` inspects explicitly supplied local files. Lutris YAML is parsed with `yaml.safe_load`; PlayOnLinux `.pol` files are parsed as text only. No script is sourced, executed, downloaded, extracted, or allowed to create a prefix or game install.
+
+```sh
+ewt scripts inspect ~/installers/game.yml
+ewt scripts inspect ~/scripts/game.pol
+ewt scripts import ~/installers/game.yml --dry-run
+ewt scripts import ~/installers/game.yml --yes
+```
+
+`inspect` prints the parsed metadata and risk flags. `import` first shows a preview; only `--yes` saves an inert game record whose notes contain the metadata. Those records are marked `metadata_only`: they cannot be launched, and EloWineTool never turns installer directives into commands. The GUI equivalent is **Config → Installer metadata → Inspect file**.
+
+### Controller handoff
+
+The game editor's **Controller profile** fields store advisory metadata: a profile name/id, a backend hint (`steam-input`, `gamescope` or `manual`) and notes. They do not change argv, environment variables or Steam config. Steam Input profiles are configured in Steam, and Gamescope is still controlled by the existing per-game Gamescope wrapper and `gamescope_args`. `ewt games controller <id>` prints a read-only summary of the metadata plus the current expected Steam Launch Options.
 
 ## Minecraft
 
@@ -521,6 +543,9 @@ ewt games launch <id> --dry-run
 - Lepton is aarch64-only and is not used as emulation on x86_64.
 - Waydroid needs its container service; ARM-only APKs need an ARM translation layer.
 - Steam-side tool choices for Luxtorpeda/SteamTinkerLaunch still have to be made in Steam when using them as Steam Play tools.
+- Availability checks are advisory metadata only: they do not download, install, update or remove runners, and an offline source is reported rather than failing the whole check.
+- Installer inspection accepts explicit local paths only; no remote script sources, payload downloads or script execution are supported.
+- Controller profiles are notes for tools you configure yourself; EloWineTool does not create or edit Steam Input VDFs.
 
 ## Development
 
@@ -547,6 +572,8 @@ src/elowinetool/
   gui.py                           GTK 3 interface
   discovery.py                     runner/tool/core discovery
   catalog.py                       bundled version catalog
+  runner_availability.py           read-only upstream release metadata checks
+  installer_metadata.py            read-only Lutris/PlayOnLinux script inspection
   runner_catalog.json              generated catalog of known runner versions
   covers.py                        cover lookup, download and APK splash extraction
   launcher.py                      command construction + wrappers

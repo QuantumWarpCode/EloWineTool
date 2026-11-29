@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .game_fields import wrapper_override
+from .game_fields import CONTROLLER_BACKENDS, wrapper_override
 from .models import EMULATOR_TYPES, PREFIX_TYPES, PROTON_TYPES, STEAM_TOOL_TYPES, WINE_TYPES, Runner
 from .paths import Paths
 from .prefix_fields import prefix_config_env
@@ -185,6 +185,37 @@ def expected_steam_launch_options(
     return f"{prefix} {tail}".strip()
 
 
+def describe_controller_handoff(
+    game: dict[str, Any],
+    settings: Settings,
+    current_steam_options: str = "",
+) -> dict[str, Any]:
+    """Summarize advisory controller metadata and the existing handoff controls.
+
+    This is read-only. Steam Input profiles are configured in Steam and
+    Gamescope is already controlled by ``wrappers.gamescope`` and
+    ``gamescope_args``; this helper only describes those settings.
+    """
+    controller = game.get("controller")
+    controller = controller if isinstance(controller, dict) else {}
+    backend = str(controller.get("backend") or "manual")
+    if backend not in CONTROLLER_BACKENDS:
+        backend = "manual"
+    prefs = settings.get("preferences", {})
+    override = wrapper_override(game, "gamescope")
+    gamescope_enabled = bool(prefs.get("gamescope", False)) if override is None else override
+    return {
+        "profile": str(controller.get("profile") or ""),
+        "backend": backend,
+        "notes": str(controller.get("notes") or ""),
+        "gamescope_enabled": gamescope_enabled,
+        "steam_launch_options": expected_steam_launch_options(
+            game, settings, current_steam_options,
+        ),
+        "read_only": True,
+    }
+
+
 def _wrappers(
     game: dict[str, Any], runner: Runner, settings: Settings, tools: dict[str, str]
 ) -> list[list[str]]:
@@ -253,6 +284,10 @@ def build_game_command(
     tools: dict[str, str],
 ) -> tuple[list[str], dict[str, str], str | None]:
     """Return (argv, environment, working_directory)."""
+    if game.get("metadata_only"):
+        raise EWTError(
+            "This is a metadata-only installer record; EloWineTool cannot launch it"
+        )
     if not runner.installed:
         raise EWTError(f"Runner {runner.name} {runner.version} is not installed")
     if not runner.enabled:

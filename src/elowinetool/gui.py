@@ -32,6 +32,7 @@ from .fixes import apply_fix, load_recipes, open_recipe_in_editor, revert_fix, s
 from .game_editor import relevant_game_fields
 from .game_fields import build_game_changes, game_config_values, parse_bool
 from .games import ensure_game_prefix, import_apks, import_roms, import_steam, make_game, scan_for_games
+from .installer_metadata import inspect_script, summarize_install_scripts
 from .launcher import build_game_command, expected_steam_launch_options, launch, run_prefix_tool
 from .launcher_config import describe_view, views as launcher_config_views
 from .launchers import LAUNCHERS, detect_launchers, import_launchers, launch_launcher
@@ -70,6 +71,7 @@ from .prefix_templates import (
 )
 from .prefixes import create_prefix, delete_prefix
 from .program_inventory import program_game, scan_programs
+from .runner_availability import check_installed, describe_availability
 from .protontricks import (
     apply_verbs as apply_protontricks_verbs,
     describe_verbs as describe_protontricks_verbs,
@@ -92,18 +94,9 @@ from .winetricks import apply_verbs, describe_apply, list_verbs, normalize_verbs
 
 # GUI slots reserved for the local PLAN.md roadmap. Each slot is visible but
 # inert: it documents where a planned feature will live without claiming the
-# feature already exists. All Tier 2 slots are implemented; only the Tier 3
-# controller handoff remains reserved. Keys are used by tests.
-PLANNED_GUI_SLOTS: dict[str, dict[str, str]] = {
-    "controller": {
-        "plan": "Tier 3 item 14",
-        "title": "Controller profile handoff",
-        "description": (
-            "Store per-game controller profile notes and hand off to Steam Input "
-            "or Gamescope without implementing a new remapper."
-        ),
-    },
-}
+# feature already exists. All Tier 1-3 features are now implemented, so no
+# slots remain. The helpers stay available for future roadmap items.
+PLANNED_GUI_SLOTS: dict[str, dict[str, str]] = {}
 
 
 def planned_slot_note(key: str) -> str:
@@ -671,10 +664,29 @@ class App:
         configuration_row("source", "Source", source)
         notes = Gtk.Entry(text=config["notes"])
         configuration_row("notes", "Notes", notes)
-        controller = Gtk.CheckButton(label="Controller profile handoff (planned)")
-        controller.set_sensitive(False)
-        controller.set_tooltip_text(planned_slot_note("controller"))
-        configuration_row("controller", "", controller)
+        controller_backend_options = [
+            ("default", "Not specified"),
+            ("steam-input", "Steam Input"),
+            ("gamescope", "Gamescope"),
+            ("manual", "Manual notes"),
+        ]
+        controller_profile = Gtk.Entry(text=config["controller_profile"])
+        controller_profile.set_placeholder_text("Steam Input profile name/id")
+        controller_backend = self.choice_combo(
+            controller_backend_options, config["controller_backend"],
+        )
+        controller_notes = Gtk.Entry(text=config["controller_notes"])
+        controller_notes.set_placeholder_text("Setup notes (not executed)")
+        controller_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        controller_box.pack_start(controller_profile, False, False, 0)
+        controller_box.pack_start(controller_backend, False, False, 0)
+        controller_box.pack_start(controller_notes, False, False, 0)
+        controller_box.set_tooltip_text(
+            "Advisory metadata only. Configure Steam Input or Gamescope in their "
+            "own tools; existing Gamescope wrappers and Steam Launch Options "
+            "remain the actual handoff controls."
+        )
+        configuration_row("controller", "Controller\nprofile", controller_box)
 
         def current_runner_type() -> str | None:
             runner_id = runner.get_active_id()
@@ -737,6 +749,9 @@ class App:
             "cover": cover.get_text(),
             "source": source.get_text(),
             "notes": notes.get_text(),
+            "controller_profile": controller_profile.get_text(),
+            "controller_backend": controller_backend.get_active_id() or "default",
+            "controller_notes": controller_notes.get_text(),
         }
         dialog.destroy()
         return result, values
@@ -975,8 +990,8 @@ class App:
         Gtk = self.Gtk
         self.launchers: list[Any] = []
         self.launchers_store, launchers_view = self.make_tree(
-            ["ID", "Name", "Kind", "Source", "Version", "Command", "Path"],
-            [str, str, str, str, str, str, str],
+            ["ID", "Name", "Kind", "Source", "Mode", "Version", "Command", "Path"],
+            [str, str, str, str, str, str, str, str],
         )
         launchers_view.get_column(0).set_visible(False)
         launchers_view.connect("row-activated", lambda *_: self.on_launch_launcher(None))
@@ -1002,6 +1017,7 @@ class App:
         for launcher in self.launchers:
             self.launchers_store.append([
                 launcher.id, launcher.name, launcher.kind, launcher.source,
+                "Metadata only" if launcher.metadata_only else "Launchable",
                 launcher.version or "-", launcher.command_text, str(launcher.path or "-"),
             ])
 
@@ -1023,6 +1039,9 @@ class App:
         launcher = self._selected_launcher()
         if not launcher:
             return
+        if launcher.metadata_only:
+            self.show_info(f"{launcher.name} is metadata only; it cannot be launched here.")
+            return
         self.log("Launch: " + launcher.command_text)
 
         def task() -> None:
@@ -1039,6 +1058,7 @@ class App:
         self.show_info("\n".join([
             f"Name: {launcher.name} ({launcher.id})",
             f"Kind: {launcher.kind}  Source: {launcher.source}",
+            f"Mode: {'Metadata only' if launcher.metadata_only else 'Launchable'}",
             f"Version: {launcher.version or '-'}",
             f"Command: {launcher.command_text}",
             f"Path: {launcher.path or '-'}",
@@ -1081,6 +1101,7 @@ class App:
         toolbar.pack_start(self.button("Refresh discovery", self.on_refresh_runners), False, False, 0)
         toolbar.pack_start(self.button("Enable / disable", self.on_toggle_runner), False, False, 0)
         toolbar.pack_start(self.button("Details", self.on_runner_info), False, False, 0)
+        toolbar.pack_start(self.button("Check available", self.on_check_runner_availability), False, False, 0)
         self.runners_installed_filter = Gtk.CheckButton(label="Show only installed")
         self.runners_recommended_filter = Gtk.CheckButton(label="Show only recommended")
         for checkbox in (self.runners_installed_filter, self.runners_recommended_filter):
@@ -1115,6 +1136,22 @@ class App:
             self.log(f"Found {installed} installed runners; {uninstalled} catalog versions are uninstalled")
             self.GLib.idle_add(self.refresh_runners)
             self.GLib.idle_add(self.refresh_settings)
+
+        self.async_task(task)
+
+    def on_check_runner_availability(self, _widget: Any = None) -> None:
+        """Read-only metadata check; never installs or updates anything."""
+
+        def task() -> None:
+            try:
+                report, comparisons = check_installed(
+                    self.ctx.discovery.collect_installed(),
+                )
+                self.GLib.idle_add(
+                    self.show_info, describe_availability(report, comparisons),
+                )
+            except Exception as exc:  # noqa: BLE001 - show failures without crashing the UI
+                self.GLib.idle_add(self.show_error, f"Availability check failed: {exc}")
 
         self.async_task(task)
 
@@ -2195,11 +2232,42 @@ class App:
         launcher_page.pack_start(launcher_toolbar, False, False, 0)
         launcher_page.pack_start(launcher_scrolled, True, True, 0)
 
+        installer_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        installer_page.set_border_width(8)
+        installer_page.pack_start(
+            Gtk.Label(
+                label="Installer scripts (metadata only; never executed or downloaded)",
+                xalign=0.0,
+            ),
+            False, False, 0,
+        )
+        self.installer_views: dict[str, Any] = {}
+        self.installer_store, installer_view = self.make_tree(
+            ["File", "Kind", "Name", "Version", "Warnings"],
+            [str, str, str, str, str],
+        )
+        installer_scrolled = Gtk.ScrolledWindow()
+        installer_scrolled.add(installer_view)
+        installer_scrolled.set_min_content_height(140)
+        self.installer_view = installer_view
+        installer_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        installer_toolbar.pack_start(
+            self.button("Inspect file", self.on_inspect_installer), False, False, 0,
+        )
+        installer_toolbar.pack_start(
+            self.button("Details", self.on_installer_info), False, False, 0,
+        )
+        installer_page.pack_start(installer_toolbar, False, False, 0)
+        installer_page.pack_start(installer_scrolled, True, True, 0)
+
         # Performance profiles and config portability share this slot so the
         # preset system can build on the same JSON profile format later.
         self.config_tools = Gtk.Notebook()
         self.config_tools.append_page(lutris_page, Gtk.Label(label="Lutris"))
         self.config_tools.append_page(launcher_page, Gtk.Label(label="Launchers"))
+        self.config_tools.append_page(
+            installer_page, Gtk.Label(label="Installer metadata"),
+        )
         self.config_tools.append_page(
             self._build_config_profiles_panel(), Gtk.Label(label="Profiles"),
         )
@@ -2533,6 +2601,41 @@ class App:
         view = self._selected_launcher_config()
         if view:
             self.show_info(describe_view(view))
+
+    def on_inspect_installer(self, _widget: Any = None) -> None:
+        path = self._ask_file("Inspect local installer script (read-only)")
+        if not path:
+            return
+        try:
+            view = inspect_script(path)
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        data = view.to_dict()
+        self.installer_views[data["source_file"]] = view
+        self.installer_store.append([
+            data["source_file"],
+            data["source_kind"],
+            data.get("name") or data.get("title") or "(unnamed)",
+            data.get("version") or data.get("wine_version") or "-",
+            str(len(data["warnings"])),
+        ])
+        summary = summarize_install_scripts([view])
+        self.log(
+            f"Inspected {summary['count']} installer script; nothing was executed or downloaded."
+        )
+
+    def on_installer_info(self, _widget: Any = None) -> None:
+        row = self.selected(self.installer_view)
+        if not row:
+            return
+        view = self.installer_views.get(row[0])
+        if not view:
+            return
+        data = view.to_dict()
+        self.show_info("\n".join(
+            f"{key}: {value}" for key, value in data.items()
+        ) + "\n\nMetadata only; no script was executed.")
 
     # -- Fixes ---------------------------------------------------------
     def _build_fixes_tab(self) -> None:

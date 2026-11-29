@@ -50,7 +50,12 @@ from .games import (
     pick_runner,
     scan_for_games,
 )
-from .launcher import build_game_command, launch, run_prefix_tool
+from .installer_metadata import (
+    game_record_from_view,
+    inspect_script,
+    summarize_install_scripts,
+)
+from .launcher import build_game_command, describe_controller_handoff, launch, run_prefix_tool
 from .launcher_config import describe_view, views as launcher_config_views
 from .launchers import LAUNCHERS, detect_launchers, import_launchers
 from .lutris_config import (
@@ -64,6 +69,7 @@ from .lutris_config import (
 from .minecraft import detect_minecraft, import_minecraft
 from .models import PREFIX_TYPES, RUNNER_TYPES, STEAM_TOOL_TYPES, Runner
 from .paths import Paths
+from .runner_availability import check_installed, describe_availability
 from .performance_profiles import (
     SYNC_MODES,
     apply_profile as apply_performance_profile,
@@ -251,6 +257,22 @@ def cmd_runners(args: argparse.Namespace, ctx: Context) -> None:
     elif action == "tools":
         tools = ctx.tools
         ctx.emit(tools, lambda: format_table(["TOOL", "PATH"], sorted(tools.items())))
+    elif action == "available":
+        report, comparisons = check_installed(
+            ctx.discovery.collect_installed(),
+            offline=args.offline,
+            timeout=args.timeout,
+        )
+        if args.type:
+            comparisons = [item for item in comparisons if item.runner_type == args.type]
+        ctx.emit(
+            {
+                "report": report.to_dict(),
+                "comparisons": [item.to_dict() for item in comparisons],
+                "read_only": True,
+            },
+            lambda: describe_availability(report, comparisons),
+        )
 
 
 # -- prefixes ------------------------------------------------------------
@@ -748,6 +770,22 @@ def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
             },
             f"Set Steam Launch Options for {game['name']} with a backup of each config",
         )
+    elif action == "controller":
+        game = _game_by_id(ctx, args.id)
+        appid = str(game.get("steam_appid") or "")
+        current = steam_launch_options().get(appid, "") if appid else ""
+        summary = describe_controller_handoff(game, ctx.settings, current)
+        ctx.emit(
+            summary,
+            lambda: "\n".join([
+                f"Profile: {summary['profile'] or '-'}",
+                f"Backend: {summary['backend']}",
+                f"Notes: {summary['notes'] or '-'}",
+                f"Gamescope enabled: {summary['gamescope_enabled']}",
+                f"Steam Launch Options: {summary['steam_launch_options'] or '-'}",
+                "Read only: yes",
+            ]),
+        )
     elif action == "info":
         game = _game_by_id(ctx, args.id)
         runner = ctx.runner(game=game)
@@ -791,13 +829,75 @@ def cmd_launchers(args: argparse.Namespace, ctx: Context) -> None:
     ctx.emit(
         [entry.to_dict() for entry in entries],
         lambda: format_table(
-            ["ID", "NAME", "KIND", "SOURCE", "VERSION", "COMMAND"],
+            ["ID", "NAME", "KIND", "SOURCE", "MODE", "VERSION", "COMMAND"],
             [
                 (entry.id, entry.name, entry.kind, entry.source,
+                 "metadata" if entry.metadata_only else "launch",
                  entry.version or "-", entry.command_text)
                 for entry in entries
             ],
         ),
+    )
+
+
+def cmd_scripts(args: argparse.Namespace, ctx: Context) -> None:
+    """Inspect local installer metadata and optionally import inert notes."""
+    views = []
+    for raw_path in args.paths:
+        path = Path(raw_path).expanduser()
+        try:
+            views.append(inspect_script(path, args.kind))
+        except EWTError as exc:
+            raise EWTError(f"{path}: {exc}") from exc
+
+    summary = summarize_install_scripts(views)
+    if args.action == "inspect":
+        data = [view.to_dict() for view in views]
+        ctx.emit(
+            data,
+            lambda: "\n\n".join(
+                "\n".join([
+                    f"{item['source_kind']}: {item.get('name') or item.get('title') or '(unnamed)'}",
+                    f"File: {item['source_file']}",
+                    f"Warnings: {', '.join(item['warnings']) or 'none'}",
+                    "Metadata only; nothing was executed or downloaded.",
+                ])
+                for item in data
+            ) or "No installer scripts inspected",
+        )
+        return
+
+    records = [game_record_from_view(view) for view in views]
+    existing_files = {
+        str((game.get("installer") or {}).get("source_file") or "")
+        for game in ctx.store.games().values()
+    }
+    fresh = [
+        record for record in records
+        if str(record["installer"]["source_file"]) not in existing_files
+    ]
+    if args.dry_run or not args.yes:
+        ctx.emit(
+            {
+                "preview": [game_record_from_view(view) for view in views],
+                "would_import": len(fresh),
+                "summary": summary,
+            },
+            lambda: "\n".join([
+                "Preview only; no library changes were made.",
+                f"Would import {len(fresh)} metadata-only record(s).",
+                "Re-run with --yes to save them to the library.",
+            ]),
+        )
+        return
+
+    added: list[str] = []
+    with ctx.store.transaction():
+        for record in fresh:
+            added.append(ctx.store.add_game(record))
+    ctx.emit(
+        {"added": added, "skipped": len(records) - len(fresh), "summary": summary},
+        f"Imported {len(added)} metadata-only installer record(s); nothing was executed or downloaded.",
     )
 
 
@@ -1185,6 +1285,15 @@ def build_parser() -> argparse.ArgumentParser:
     for action in ("enable", "disable"):
         p = runners_sub.add_parser(action); p.add_argument("id")
     runners_sub.add_parser("tools")
+    r_available = runners_sub.add_parser(
+        "available", help="read-only upstream availability check; never downloads",
+    )
+    r_available.add_argument("--type", choices=RUNNER_TYPES)
+    r_available.add_argument(
+        "--offline", action="store_true",
+        help="compare against the bundled catalog instead of fetching metadata",
+    )
+    r_available.add_argument("--timeout", type=float, default=15.0)
 
     prefixes = sub.add_parser("prefixes", help="manage Wine/Proton prefixes")
     prefixes_sub = prefixes.add_subparsers(dest="action", required=True)
@@ -1285,6 +1394,10 @@ def build_parser() -> argparse.ArgumentParser:
     g_steamopts.add_argument("options", nargs="?", help="set options; omit to show current")
     g_steamopts.add_argument("--dry-run", action="store_true")
     g_steamopts.add_argument("--yes", action="store_true", help="confirm the previewed write")
+    g_controller = games_sub.add_parser(
+        "controller", help="read-only controller handoff summary",
+    )
+    g_controller.add_argument("id")
     g_info = games_sub.add_parser("info"); g_info.add_argument("id")
 
     config = sub.add_parser("config", help="settings")
@@ -1335,6 +1448,23 @@ def build_parser() -> argparse.ArgumentParser:
     t_clone.add_argument("id"); t_clone.add_argument("name"); t_clone.add_argument("--dry-run", action="store_true")
     t_remove = templates_sub.add_parser("remove"); t_remove.add_argument("id")
 
+    scripts = sub.add_parser(
+        "scripts", help="read-only inspection of local Lutris/PlayOnLinux installer metadata",
+    )
+    scripts_sub = scripts.add_subparsers(dest="action", required=True)
+    for action in ("inspect", "import"):
+        parser_action = scripts_sub.add_parser(action)
+        parser_action.add_argument("paths", nargs="+", help="explicit local script paths")
+        parser_action.add_argument(
+            "--kind", choices=["auto", "lutris", "pol"], default="auto",
+            help="script format; auto detects from file extension",
+        )
+        if action == "import":
+            parser_action.add_argument("--dry-run", action="store_true")
+            parser_action.add_argument(
+                "--yes", action="store_true", help="confirm saving metadata notes to the library",
+            )
+
     lutris = sub.add_parser("lutris", help="inspect and configure Lutris games")
     lutris_sub = lutris.add_subparsers(dest="action", required=True)
     lutris_sub.add_parser("list")
@@ -1361,6 +1491,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace, Context], None]] = {
     "profiles": cmd_profiles,
     "games": cmd_games,
     "launchers": cmd_launchers,
+    "scripts": cmd_scripts,
     "verbs": cmd_verbs,
     "protontricks": cmd_protontricks,
     "templates": cmd_templates,

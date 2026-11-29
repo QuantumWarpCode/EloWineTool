@@ -85,6 +85,11 @@ def _variant_key(runner: Runner) -> str:
     return runner.type
 
 
+# Public aliases for read-only consumers such as the availability checker.
+version_key = _version_key
+variant_key = _variant_key
+
+
 def _recommendation_group(runner: Runner) -> str:
     """Group versions where only the newest one is worth recommending."""
     if runner.type == "proton":

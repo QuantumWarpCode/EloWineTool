@@ -18,6 +18,15 @@ from .store import Store
 from .utils import EWTError, expand, run_command, slugify
 
 LAUNCHERS = ("bottles", "heroic", "itch", "lutris")
+# Storefront clients that are detected for metadata only. They are never
+# registered as runners, never imported as games, and never launched from
+# EloWineTool; Lutris-owned copies stay on the existing Lutris handoff path.
+METADATA_LAUNCHERS = (
+    ("gog-galaxy", "GOG Galaxy", "Storefront (metadata only)", ("gog-galaxy", "galaxyclient")),
+    ("epic-games", "Epic Games Launcher", "Storefront (metadata only)", ("epicgameslauncher", "epic-games-launcher")),
+    ("ea-app", "EA App", "Storefront (metadata only)", ("ea-app", "eadesktop")),
+    ("ubisoft-connect", "Ubisoft Connect", "Storefront (metadata only)", ("ubisoft-connect", "uplay")),
+)
 _LUTRIS_CACHE: dict[str, tuple[tuple[Any, ...], list[dict[str, Any]]]] = {}
 
 
@@ -33,9 +42,12 @@ class LauncherInstallation:
     path: Path | None = None
     version: str = ""
     details: str = ""
+    metadata_only: bool = False
 
     @property
     def command_text(self) -> str:
+        if self.metadata_only:
+            return "Metadata only (not launchable)"
         return shlex.join(self.command)
 
     def to_dict(self) -> dict[str, Any]:
@@ -70,6 +82,15 @@ LUTRIS_CLIENTS = (
     ("riot-client", "Riot Client", ("riot client", "riot-client")),
 )
 
+# Native metadata IDs mapped to the equivalent Lutris client entry, so a
+# storefront detected both ways is reported once through its Lutris handoff.
+_LUTRIS_CLIENT_FOR_METADATA = {
+    "gog-galaxy": "gog-galaxy",
+    "epic-games": "epic-games-store",
+    "ea-app": "ea-app",
+    "ubisoft-connect": "ubisoft-connect",
+}
+
 LUTRIS_RUNNER_TYPES = {
     "libretro": "retroarch",
     "dolphin": "dolphin",
@@ -102,7 +123,7 @@ def detect_launchers(tools: dict[str, str] | None = None) -> list[LauncherInstal
         return Path(found).resolve() if found else None
 
     def add(entry: LauncherInstallation) -> None:
-        if entry.id in seen or not entry.command:
+        if entry.id in seen or (not entry.command and not entry.metadata_only):
             return
         seen.add(entry.id)
         entries.append(entry)
@@ -130,11 +151,37 @@ def detect_launchers(tools: dict[str, str] | None = None) -> list[LauncherInstal
             add(entry)
         for entry in _lutris_game_entries(lutris):
             add(entry)
+
+    for launcher_id, display, kind, candidates in METADATA_LAUNCHERS:
+        lutris_id = _LUTRIS_CLIENT_FOR_METADATA[launcher_id]
+        if f"lutris-{lutris_id}" in seen:
+            continue
+        for candidate in candidates:
+            path = find_tool(candidate)
+            if not path:
+                continue
+            add(LauncherInstallation(
+                id=f"storefront-{launcher_id}",
+                name=display,
+                kind=kind,
+                source="metadata",
+                command=[],
+                path=path,
+                details=(
+                    f"Detected from {candidate} on PATH. Metadata only: this client "
+                    "is not a runner and cannot be launched by EloWineTool. "
+                    "Configure games in the storefront itself."
+                ),
+                metadata_only=True,
+            ))
+            break
     return sorted(entries, key=lambda entry: (entry.kind.lower(), entry.name.lower()))
 
 
 def launch_launcher(launcher: LauncherInstallation, dry_run: bool = False) -> subprocess.Popen[bytes] | None:
     """Start a detected launcher without blocking the caller."""
+    if launcher.metadata_only:
+        raise EWTError(f"{launcher.name} is metadata-only and cannot be launched")
     if not launcher.command:
         raise EWTError(f"Launcher {launcher.name} has no launch command")
     if dry_run:

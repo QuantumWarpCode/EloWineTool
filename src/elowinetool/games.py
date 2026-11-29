@@ -102,6 +102,7 @@ def make_game(
         "launch_command": None,
         "launch_via_steam": False,
         "use_protontricks": False,
+        "metadata_only": False,
         "fixes": [],
         "source": source,
         "notes": "",
