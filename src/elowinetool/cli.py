@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
+from .catalog import filter_runners
 from .discovery import Discovery
 from .fixes import (
     apply_fix,
@@ -76,7 +77,7 @@ from .known_configs import (
 )
 from .launcher import build_game_command, describe_controller_handoff, launch, run_prefix_tool
 from .launcher_config import describe_view, views as launcher_config_views
-from .launchers import LAUNCHERS, detect_launchers, import_launchers
+from .launchers import LAUNCHERS, detect_launchers, import_launchers, launch_launcher
 from .steam_dependencies import discover as discover_steam_dependencies
 from .lutris_config import (
     apply_config as apply_lutris_config,
@@ -229,8 +230,11 @@ def cmd_runners(args: argparse.Namespace, ctx: Context) -> None:
         runners = ctx.runners
         if args.type:
             runners = [r for r in runners if r.type == args.type]
-        if args.installed_only:
-            runners = [r for r in runners if r.installed]
+        runners = filter_runners(
+            runners,
+            installed_only=getattr(args, "installed_only", False),
+            recommended_only=getattr(args, "recommended_only", False),
+        )
         if args.uninstalled:
             runners = [r for r in runners if not r.installed]
         ctx.emit(
@@ -1004,6 +1008,36 @@ def cmd_steam_dependencies(args: argparse.Namespace, ctx: Context) -> None:
 
 
 def cmd_launchers(args: argparse.Namespace, ctx: Context) -> None:
+    if args.action == "launch":
+        needle = args.id.strip().lower()
+        entries = detect_launchers(ctx.tools)
+        launcher = next(
+            (
+                entry for entry in entries
+                if needle == entry.id.lower() or needle == entry.name.lower()
+            ),
+            None,
+        )
+        if not launcher:
+            raise EWTError(f"Unknown launcher {args.id!r}")
+        preview = "\n".join([
+            f"Launch {launcher.name} ({launcher.id})",
+            f"Mode: {'metadata only' if launcher.metadata_only else 'launch'}",
+            f"Command: {launcher.command_text or '-'}",
+        ])
+        launch_launcher(launcher, dry_run=True)
+        if getattr(args, "dry_run", False):
+            ctx.emit(
+                {"id": launcher.id, "name": launcher.name, "preview": preview, "dry_run": True},
+                preview + "\n\nDry run; nothing was launched.",
+            )
+            return
+        launch_launcher(launcher)
+        ctx.emit(
+            {"id": launcher.id, "name": launcher.name, "launched": True},
+            f"Launched {launcher.name}",
+        )
+        return
     if args.action == "config":
         found = launcher_config_views(args.launchers)
         if args.id:
@@ -1382,7 +1416,8 @@ def cmd_config(args: argparse.Namespace, ctx: Context) -> None:
         subprocess.run([editor, str(ctx.paths.settings_file)], check=False)
 
 
-def cmd_doctor(args: argparse.Namespace, ctx: Context) -> None:
+def build_doctor_report(ctx: Context) -> dict[str, Any]:
+    """Build the shared read-only setup report used by the CLI and GUI."""
     runners = ctx.runners
     installed = [r for r in runners if r.installed]
     uninstalled = [r for r in runners if not r.installed]
@@ -1422,7 +1457,7 @@ def cmd_doctor(args: argparse.Namespace, ctx: Context) -> None:
     for runner in installed:
         counts[runner.type] = counts.get(runner.type, 0) + 1
     minecraft_entries = detect_minecraft(ctx.settings, ctx.runners)
-    data = {
+    return {
         "version": __version__,
         "gtk_available": gtk_available,
         "runners": counts,
@@ -1437,17 +1472,28 @@ def cmd_doctor(args: argparse.Namespace, ctx: Context) -> None:
         "minecraft_bedrock": sum(1 for entry in minecraft_entries if entry.edition == "Bedrock"),
         "warnings": warnings,
     }
-    ctx.emit(data, lambda: "\n".join([
-        f"EloWineTool {__version__}",
-        f"Runners: {len(installed)} installed, {len(uninstalled)} uninstalled catalog versions",
-        "Installed: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"),
-        f"Games: {len(ctx.store.games())}  Prefixes: {len(ctx.store.prefixes())}  Fix recipes: {len(recipes)}",
-        f"Minecraft: {len(minecraft_entries)} detected "
-        f"({sum(1 for entry in minecraft_entries if entry.edition == 'Java')} Java, "
-        f"{sum(1 for entry in minecraft_entries if entry.edition == 'Bedrock')} Bedrock)",
-        "Tools: " + ", ".join(sorted(tools)),
-        "Warnings: " + ("; ".join(warnings) if warnings else "none"),
-    ]))
+
+
+def describe_doctor_report(data: dict[str, Any]) -> str:
+    """Render a doctor report in the same shape for both interfaces."""
+    counts = data.get("runners") or {}
+    return "\n".join([
+        f"EloWineTool {data.get('version', __version__)}",
+        f"Runners: {data.get('runners_installed', 0)} installed, "
+        f"{data.get('runners_uninstalled', 0)} uninstalled catalog versions",
+        "Installed: " + (", ".join(f"{key}={value}" for key, value in sorted(counts.items())) or "none"),
+        f"Games: {data.get('games', 0)}  Prefixes: {data.get('prefixes', 0)}  "
+        f"Fix recipes: {data.get('fix_recipes', 0)}",
+        f"Minecraft: {data.get('minecraft_detected', 0)} detected "
+        f"({data.get('minecraft_java', 0)} Java, {data.get('minecraft_bedrock', 0)} Bedrock)",
+        "Tools: " + ", ".join(sorted(data.get("tools") or {})),
+        "Warnings: " + ("; ".join(data.get("warnings") or []) or "none"),
+    ])
+
+
+def cmd_doctor(args: argparse.Namespace, ctx: Context) -> None:
+    report = build_doctor_report(ctx)
+    ctx.emit(report, lambda: describe_doctor_report(report))
 
 
 # -- argparse ------------------------------------------------------------
@@ -1460,6 +1506,10 @@ def build_parser() -> argparse.ArgumentParser:
     runners = sub.add_parser("runners", help="discover and manage runners")
     runners_sub = runners.add_subparsers(dest="action", required=True)
     r_list = runners_sub.add_parser("list"); r_list.add_argument("--type", choices=RUNNER_TYPES)
+    r_list.add_argument(
+        "--recommended-only", action="store_true",
+        help="show one recommended build per runner family",
+    )
     status_filter = r_list.add_mutually_exclusive_group()
     status_filter.add_argument("--installed-only", action="store_true", help="hide catalog versions that are not installed")
     status_filter.add_argument("--uninstalled", action="store_true", help="show only catalog versions that are not installed")
@@ -1627,9 +1677,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="list read-only Steam tools, runtimes and redistributables",
     )
 
-    launchers = sub.add_parser("launchers", help="list installed launcher apps")
+    launchers = sub.add_parser("launchers", help="inspect and launch detected launcher apps")
     launchers_sub = launchers.add_subparsers(dest="action", required=True)
     launchers_sub.add_parser("list")
+    l_launch = launchers_sub.add_parser("launch", help="launch a detected launcher app")
+    l_launch.add_argument("id", help="launcher ID or display name")
+    l_launch.add_argument("--dry-run", action="store_true", help="preview without launching")
     l_config = launchers_sub.add_parser("config", help="read launcher configuration views")
     l_config.add_argument("--launcher", dest="launchers", action="append", choices=LAUNCHERS)
     l_config.add_argument("--id", help="filter by view name or config path")

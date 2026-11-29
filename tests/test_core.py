@@ -31,6 +31,7 @@ from elowinetool.cli import (  # noqa: E402
     cmd_runners,
     cmd_games,
     cmd_known_configs,
+    cmd_launchers,
     cmd_protontricks,
     cmd_lutris,
     cmd_prefixes,
@@ -1467,6 +1468,111 @@ class TestGuiImportRefresh(unittest.TestCase):
             self.assertEqual(home_store.append.call_args.args[0][1], "Game")
 
 
+@unittest.skipIf(GuiApp is None, f"PyGObject unavailable: {GUI_IMPORT_ERROR}")
+class TestGuiParity(unittest.TestCase):
+    def test_known_config_import_requires_confirmation(self):
+        config = {
+            "id": "cfg", "name": "Config", "launcher": "lutris",
+            "match": {"names": ["Game"]}, "settings": {"dxvk": True},
+        }
+        app = SimpleNamespace(
+            ctx=SimpleNamespace(
+                store=Mock(), paths=SimpleNamespace(state_file=Path("/tmp/state.json")),
+            ),
+            _ask_file=Mock(return_value=Path("/tmp/known.json")),
+            confirm_changes=Mock(return_value=False),
+            show_error=Mock(), show_info=Mock(), log=Mock(),
+            refresh_known_configs=Mock(),
+        )
+        with patch("elowinetool.gui.read_known_config", return_value=config), \
+                patch("elowinetool.gui.describe_import", return_value="preview"), \
+                patch("elowinetool.gui.import_known_config") as importer:
+            GuiApp.on_import_known_config(app)
+        app.confirm_changes.assert_called_once_with("preview")
+        importer.assert_not_called()
+
+    def test_known_config_apply_previews_and_requires_confirmation(self):
+        config = {
+            "id": "cfg", "name": "Config", "launcher": "lutris",
+            "match": {"names": ["Game"]}, "settings": {"dxvk": True},
+        }
+        change = SimpleNamespace(changed=True)
+        app = SimpleNamespace(
+            ctx=SimpleNamespace(
+                store=SimpleNamespace(get_known_config=Mock(return_value=config)),
+            ),
+            _selected_known_config=lambda: ("cfg", config),
+            confirm_changes=Mock(return_value=False),
+            show_info=Mock(), show_error=Mock(), log=Mock(),
+        )
+        with patch("elowinetool.gui.resolve_targets", return_value=[]), \
+                patch("elowinetool.gui.build_changes", return_value=[change]), \
+                patch("elowinetool.gui.apply_preview", return_value="preview"), \
+                patch("elowinetool.gui.steam_is_running", return_value=False), \
+                patch("elowinetool.gui.apply_known_config") as applier:
+            GuiApp.on_apply_known_config(app)
+        app.confirm_changes.assert_called_once_with("preview")
+        applier.assert_not_called()
+
+    def test_known_config_remove_backs_up_state(self):
+        config = {"id": "cfg", "name": "Config", "launcher": "lutris"}
+        store = Mock()
+        store.get_known_config.return_value = config
+        app = SimpleNamespace(
+            ctx=SimpleNamespace(
+                store=store, paths=SimpleNamespace(state_file=Path("/tmp/state.json")),
+            ),
+            _selected_known_config=lambda: ("cfg", config),
+            confirm_changes=Mock(return_value=True),
+            show_error=Mock(), show_info=Mock(), log=Mock(),
+            refresh_known_configs=Mock(),
+        )
+        with patch("elowinetool.gui.backup_if_exists", return_value=None), \
+                patch("elowinetool.gui.describe_known_config", return_value="config"):
+            GuiApp.on_remove_known_config(app)
+        store.remove_known_config.assert_called_once_with("cfg")
+        self.assertIn("no prior state file", app.log.call_args.args[0])
+
+    def test_fix_history_is_read_only(self):
+        store = Mock()
+        store.applications.return_value = [{
+            "fix_name": "Wrapper fix", "game_id": "game", "applied_at": "now",
+        }]
+        app = SimpleNamespace(
+            ctx=SimpleNamespace(store=store), show_info=Mock(), log=Mock(),
+        )
+        GuiApp.on_fix_history(app)
+        self.assertIn("Wrapper fix", app.show_info.call_args.args[0])
+        store.applications.assert_called_once_with()
+
+    def test_minecraft_detection_does_not_import(self):
+        entry = SimpleNamespace(
+            id="java-1-21", edition="Java", version="1.21", source="Official",
+            runner_id="native-linux", path=Path("/mc/1.21"),
+        )
+        app = SimpleNamespace(
+            ctx=SimpleNamespace(settings=object(), runners=[]),
+            async_task=lambda func, done=None: done(func()) if done else func(),
+            show_info=Mock(), log=Mock(),
+        )
+        with patch("elowinetool.gui.detect_minecraft", return_value=[entry]), \
+                patch("elowinetool.gui.import_minecraft") as importer:
+            GuiApp.on_detect_minecraft(app)
+        importer.assert_not_called()
+        self.assertIn("java-1-21", app.show_info.call_args.args[0])
+        self.assertIn("no library records added", app.log.call_args.args[0])
+
+    def test_doctor_button_is_read_only(self):
+        app = SimpleNamespace(
+            ctx=object(), show_info=Mock(), show_error=Mock(), log=Mock(),
+        )
+        with patch("elowinetool.gui.build_doctor_report", return_value={"version": "0.4.0"}), \
+                patch("elowinetool.gui.describe_doctor_report", return_value="doctor report"):
+            GuiApp.on_doctor_report(app)
+        self.assertEqual(app.show_info.call_args.args[0], "doctor report")
+        self.assertIn("read-only", app.log.call_args.args[0])
+
+
 class TestRunnerFlavors(unittest.TestCase):
     def test_wine_flavor_detection(self):
         discovery = Discovery(None, None)  # _wine_flavor is a pure helper
@@ -1614,6 +1720,23 @@ class TestRunnerCatalog(unittest.TestCase):
             )],
             ["installed"],
         )
+
+    def test_cli_recommended_only_uses_the_shared_filter(self):
+        runners = [
+            Runner(id="current", name="Current", type="wine", binary=Path("/wine")),
+            Runner(id="old", name="Old", type="wine", binary=MISSING_BINARY,
+                   status="uninstalled", recommended=False),
+        ]
+        emitted: list[Any] = []
+        ctx = SimpleNamespace(runners=runners, emit=lambda data, _text: emitted.append(data))
+        cmd_runners(
+            SimpleNamespace(
+                action="list", type=None, installed_only=False,
+                uninstalled=False, recommended_only=True,
+            ),
+            ctx,
+        )
+        self.assertEqual([runner["id"] for runner in emitted[-1]], ["current"])
 
     def test_installed_latest_version_stays_recommended(self):
         installed = [Runner(
@@ -4740,6 +4863,33 @@ class TestNewCliCommands(unittest.TestCase):
         self.assertEqual(args.launchers, ["lutris"])
         args = parser.parse_args(["steam-dependencies"])
         self.assertEqual(args.command, "steam-dependencies")
+
+    def test_parser_accepts_cli_gui_parity_options(self):
+        parser = build_parser()
+        args = parser.parse_args(["runners", "list", "--recommended-only"])
+        self.assertTrue(args.recommended_only)
+        args = parser.parse_args(["launchers", "launch", "lutris", "--dry-run"])
+        self.assertEqual(args.command, "launchers")
+        self.assertEqual(args.action, "launch")
+        self.assertEqual(args.id, "lutris")
+        self.assertTrue(args.dry_run)
+
+    def test_launchers_launch_dry_run_does_not_start_process(self):
+        launcher = SimpleNamespace(
+            id="lutris", name="Lutris", metadata_only=False,
+            command_text="lutris", to_dict=lambda: {"id": "lutris"},
+        )
+        emitted: list[Any] = []
+        ctx = SimpleNamespace(
+            tools={}, emit=lambda data, text: emitted.append((data, text)),
+        )
+        with patch("elowinetool.cli.detect_launchers", return_value=[launcher]), \
+                patch("elowinetool.cli.launch_launcher") as starter:
+            cmd_launchers(
+                SimpleNamespace(action="launch", id="lutris", dry_run=True), ctx,
+            )
+        starter.assert_called_once_with(launcher, dry_run=True)
+        self.assertTrue(emitted[-1][0]["dry_run"])
 
     def test_parser_accepts_protontricks_commands(self):
         parser = build_parser()

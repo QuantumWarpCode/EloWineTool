@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -9,8 +11,8 @@ from typing import Any, Callable
 
 from . import __version__
 from .catalog import filter_runners
-from .cli import Context
-from .config_bridge import apply_changes, preview_changes
+from .cli import Context, build_doctor_report, describe_doctor_report
+from .config_bridge import apply_changes, backup_if_exists, preview_changes
 from .desktop_entries import (
     WRITE_ACTIONS,
     apply_plan as apply_desktop_entry_plan,
@@ -47,6 +49,17 @@ from .games import (
     scan_for_games,
 )
 from .installer_metadata import inspect_script, summarize_install_scripts
+from .known_configs import (
+    apply_known_config,
+    apply_preview,
+    build_changes,
+    describe_import,
+    describe_known_config,
+    describe_resolved,
+    import_known_config,
+    read_known_config,
+    resolve_targets,
+)
 from .launcher import build_game_command, expected_steam_launch_options, launch, run_prefix_tool
 from .launcher_config import describe_view, views as launcher_config_views
 from .launchers import LAUNCHERS, detect_launchers, import_launchers, launch_launcher
@@ -56,7 +69,7 @@ from .lutris_config import (
     list_configs as lutris_configs,
     propose_change as propose_lutris_change,
 )
-from .minecraft import import_minecraft
+from .minecraft import detect_minecraft, import_minecraft
 from .models import PREFIX_TYPES, PROTON_TYPES, Runner
 from .steam_dependencies import SteamDependency, discover as discover_steam_dependencies
 from .performance_profiles import (
@@ -108,6 +121,8 @@ from .updater import UpdatePackage, UpdateResult, download_update, install_updat
 from .utils import (
     EWTError,
     describe_command,
+    expand,
+    format_table,
     is_library_game,
     now_iso,
     steam_is_running,
@@ -145,6 +160,10 @@ HELP: dict[str, str] = {
     "apk_import": "Add Android APK metadata for Waydroid or Lepton handoff.",
     "launcher_import": "Import individual games from detected launchers into the Games tab.",
     "minecraft_import": "Detect installed Java and Bedrock Minecraft editions.",
+    "minecraft_detection": (
+        "Read-only detector matching `ewt minecraft list`. It shows what is installed "
+        "without adding library records, launching a game or downloading anything."
+    ),
     "desktop_entry": (
         "Create or refresh a local .desktop file that launches the selected game "
         "through EloWineTool with an absolute command. Source-launcher entries are "
@@ -285,12 +304,24 @@ HELP: dict[str, str] = {
         "Apply to game and Apply to prefix use the current selection on the Games "
         "or Prefixes tab. Apply globally changes default preferences."
     ),
-    "config_refresh": "Rescan Lutris, launcher config views, and saved performance profiles.",
+    "config_refresh": (
+        "Rescan Lutris, launcher config views, saved performance profiles and imported known configs."
+    ),
+    "known_configs": (
+        "Path-free launcher fix metadata shared with the CLI. Importing is inert; "
+        "applying resolves local Lutris/Steam configs, shows their diff and writes "
+        "through the backup/confirm bridge."
+    ),
+    "known_config_import": (
+        "Load a local .json known config. Secrets, absolute paths and unknown fields "
+        "are refused; the library state is backed up before a new record is stored."
+    ),
     "fix_scope": (
         "Fix recipes are curated local metadata. Review the recipe before applying "
         "it; application shows a dry-run preview and asks for confirmation."
     ),
     "suggest_scope": "Suggestions use the current game or prefix selection and are advisory only.",
+    "fix_history": "Read-only list of applied fixes, matching `ewt fixes applied`.",
     "review_fix": "Mark a recipe reviewed and enable it for application.",
     "settings_scope": (
         "Global preferences live here. Game import actions now live on the Games tab."
@@ -308,6 +339,7 @@ HELP: dict[str, str] = {
         "Check GitHub, then download and reinstall EloWineTool after confirmation. "
         "Restart the app when it finishes."
     ),
+    "doctor": "Read-only setup report matching `ewt doctor`; it changes nothing.",
     "steam_options": (
         "Edit or sync Steam Launch Options for library games. Steam must be fully "
         "exited because it can overwrite changes when it closes."
@@ -808,6 +840,10 @@ class App:
             ("Import launcher games", self.on_import_launchers, HELP["launcher_import"]),
             ("Import Minecraft", self.on_import_minecraft, HELP["minecraft_import"]),
         ], HELP["game_import"]), False, False, 0)
+        toolbar.pack_start(
+            self.button("Detect Minecraft", self.on_detect_minecraft, HELP["minecraft_detection"]),
+            False, False, 0,
+        )
         toolbar.pack_start(
             self.button("Create desktop entry", self.on_desktop_entry, HELP["desktop_entry"]),
             False, False, 0,
@@ -1514,6 +1550,26 @@ class App:
             self.GLib.idle_add(self.refresh_games)
 
         self.async_task(task)
+
+    def on_detect_minecraft(self, _widget: Any = None) -> None:
+        def finish(entries: Any) -> None:
+            if entries is None:
+                return
+            text = format_table(
+                ["ID", "EDITION", "VERSION", "SOURCE", "RUNNER", "PATH"],
+                [
+                    (entry.id, entry.edition, entry.version or "-", entry.source,
+                     entry.runner_id or "-", str(entry.path))
+                    for entry in entries
+                ],
+            )
+            self.show_info(text or "No Minecraft installations detected")
+            self.log(f"Minecraft detection: {len(entries)} read-only result(s); no library records added")
+
+        self.async_task(
+            lambda: detect_minecraft(self.ctx.settings, self.ctx.runners),
+            finish,
+        )
 
     # -- Launchers -----------------------------------------------------
     def _build_launchers_tab(self) -> None:
@@ -2866,6 +2922,28 @@ class App:
         installer_page.pack_start(installer_toolbar, False, False, 0)
         installer_page.pack_start(installer_scrolled, True, True, 0)
 
+        known_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        known_page.set_border_width(8)
+        known_page.pack_start(self.hint(HELP["known_configs"]), False, False, 0)
+        self.known_config_store, known_config_view = self.make_tree(
+            ["ID", "Name", "Launcher", "Match", "Settings"], [str] * 5,
+        )
+        known_scrolled = Gtk.ScrolledWindow()
+        known_scrolled.add(known_config_view)
+        known_scrolled.set_min_content_height(140)
+        self.known_config_view = known_config_view
+        known_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, callback, tooltip in (
+            ("Refresh known configs", self.on_refresh_known_configs, HELP["config_refresh"]),
+            ("Known config details", self.on_known_config_info, "Show the selected config and its local matches"),
+            ("Import known config file", self.on_import_known_config, HELP["known_config_import"]),
+            ("Apply selected known config", self.on_apply_known_config, "Preview and apply local launcher changes"),
+            ("Remove selected known config", self.on_remove_known_config, "Remove an imported record after confirmation"),
+        ):
+            known_toolbar.pack_start(self.button(label, callback, tooltip), False, False, 0)
+        known_page.pack_start(known_toolbar, False, False, 0)
+        known_page.pack_start(known_scrolled, True, True, 0)
+
         # Performance profiles and config portability share this slot so the
         # preset system can build on the same JSON profile format later.
         self.config_tools = Gtk.Notebook()
@@ -2874,6 +2952,7 @@ class App:
         self.config_tools.append_page(
             installer_page, Gtk.Label(label="Installer metadata"),
         )
+        self.config_tools.append_page(known_page, Gtk.Label(label="Known configs"))
         self.config_tools.append_page(
             self._build_config_profiles_panel(), Gtk.Label(label="Profiles"),
         )
@@ -3070,6 +3149,7 @@ class App:
     def refresh_config(self) -> None:
         self.refresh_lutris_configs()
         self.refresh_launcher_configs()
+        self.refresh_known_configs()
         self.refresh_profiles()
 
     def refresh_lutris_configs(self) -> None:
@@ -3276,6 +3356,119 @@ class App:
             f"{key}: {value}" for key, value in data.items()
         ) + "\n\nMetadata only; no script was executed.")
 
+    def refresh_known_configs(self) -> None:
+        self.known_config_store.clear()
+        records = self.ctx.store.known_configs()
+        for config_id, config in sorted(records.items()):
+            match = ", ".join(
+                f"{key}: {', '.join(str(value) for value in values)}"
+                for key, values in sorted((config.get("match") or {}).items())
+            )
+            settings = ", ".join(
+                f"{key}={value}"
+                for key, value in sorted((config.get("settings") or {}).items())
+            )
+            self.known_config_store.append([
+                config_id, str(config.get("name") or ""),
+                str(config.get("launcher") or ""), match, settings,
+            ])
+
+    def on_refresh_known_configs(self, _widget: Any = None) -> None:
+        self.refresh_known_configs()
+        self.log("Imported known configs refreshed from library state")
+
+    def _selected_known_config(self) -> tuple[str | None, Any | None]:
+        row = self.selected(self.known_config_view)
+        if not row:
+            return None, None
+        config_id = str(row[0])
+        return config_id, self.ctx.store.get_known_config(config_id)
+
+    def on_known_config_info(self, _widget: Any = None) -> None:
+        _config_id, config = self._selected_known_config()
+        if not config:
+            return
+        try:
+            entries = resolve_targets(config)
+            matches = [describe_resolved(entry, config) for entry in entries]
+            preview = apply_preview(config, build_changes(config, entries))
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        lines = [describe_known_config(config), f"local matches: {len(matches)}"]
+        for index, match in enumerate(matches, start=1):
+            lines.append(f"  {index}.")
+            lines.extend(
+                f"    {key}: {value}"
+                for key, value in sorted(match.items(), key=lambda item: str(item[0]))
+            )
+        lines.extend(["", preview, "", "Read-only; no files were changed."])
+        self.show_info("\n".join(lines))
+
+    def on_import_known_config(self, _widget: Any = None) -> None:
+        source = self._ask_file("Import a known config file (.json)")
+        if source is None:
+            return
+        try:
+            config = read_known_config(source)
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        if not self.confirm_changes(describe_import(config, self.ctx.store)):
+            self.log("Known config import cancelled")
+            return
+        try:
+            result = import_known_config(
+                config, self.ctx.store, self.ctx.paths, log=self.log,
+            )
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        if result.get("imported"):
+            self.show_info(f"Imported known config {result['id']}")
+        self.refresh_known_configs()
+
+    def on_apply_known_config(self, _widget: Any = None) -> None:
+        _config_id, config = self._selected_known_config()
+        if not config:
+            return
+        try:
+            entries = resolve_targets(config)
+            active = [
+                change for change in build_changes(config, entries)
+                if change.changed
+            ]
+            if not active:
+                self.show_info("No local config changes are needed")
+                return
+            preview = apply_preview(config, active)
+            if config.get("launcher") == "steam" and steam_is_running():
+                raise EWTError("Steam is running; fully exit Steam before applying Steam known configs")
+            if not self.confirm_changes(preview):
+                self.log("Known config apply cancelled")
+                return
+            report = apply_known_config(
+                config, active, confirm=lambda _: True, log=self.log,
+            )
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self.log(f"Applied known config {config['id']} to {len(report.updated)} local config(s)")
+
+    def on_remove_known_config(self, _widget: Any = None) -> None:
+        config_id, config = self._selected_known_config()
+        if not config:
+            return
+        preview = f"Remove imported known config {config_id}?\n{describe_known_config(config)}"
+        if not self.confirm_changes(preview):
+            self.log("Known config removal cancelled")
+            return
+        backup = backup_if_exists(self.ctx.paths.state_file)
+        self.ctx.store.remove_known_config(config_id)
+        detail = f"state backup: {backup.name}" if backup else "no prior state file to back up"
+        self.log(f"Removed known config {config_id}; {detail}")
+        self.refresh_known_configs()
+
     # -- Fixes ---------------------------------------------------------
     def _build_fixes_tab(self) -> None:
         Gtk = self.Gtk
@@ -3295,6 +3488,8 @@ class App:
             ("Review & enable", self.on_review_fix, HELP["review_fix"]),
             ("Edit recipe", self.on_edit_recipe, "Open the selected recipe in your text editor"),
             ("Fix details", self.on_fix_info, "Show the selected recipe's description and actions"),
+            ("Applied history", self.on_fix_history, HELP["fix_history"]),
+            ("Open fixes folder", self.on_open_fixes_folder, "Open the configured fixes directory in the file manager"),
             ("Suggest fixes for selection", self.on_suggest_fixes, HELP["suggest_scope"]),
         ):
             toolbar.pack_start(self.button(label, callback, tooltip), False, False, 0)
@@ -3387,6 +3582,34 @@ class App:
             recipe.notes,
         ])
         self.show_info(text)
+
+    def on_fix_history(self, _widget: Any = None) -> None:
+        applications = self.ctx.store.applications()
+        text = format_table(
+            ["#", "FIX", "GAME/PREFIX", "APPLIED AT"],
+            [
+                (index, application.get("fix_name"),
+                 application.get("game_id") or application.get("prefix_id") or "-",
+                 application.get("applied_at"))
+                for index, application in enumerate(applications)
+            ],
+        )
+        self.show_info(text or "No fixes have been applied")
+        self.log("Fix history is read-only")
+
+    def on_open_fixes_folder(self, _widget: Any = None) -> None:
+        path = expand(self.ctx.settings.get("fixes_dir"))
+        if not path.is_dir():
+            self.show_error(f"Fixes directory does not exist: {path}")
+            return
+        if not shutil.which("xdg-open"):
+            self.show_info(f"Fixes folder: {path}")
+            return
+        subprocess.Popen(
+            ["xdg-open", str(path)], start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+        )
+        self.log(f"Opened fixes folder: {path}")
 
     def on_apply_fix(self, _widget: Any = None) -> None:
         recipe = self._selected_fix(self.selected(self.fixes_view))
@@ -3571,6 +3794,10 @@ class App:
         )
         self.update_status = Gtk.Label(label=f"Installed: {__version__}", xalign=0.0)
         updates.pack_start(self.update_button, False, False, 0)
+        updates.pack_start(
+            self.button("Run doctor", self.on_doctor_report, HELP["doctor"]),
+            False, False, 0,
+        )
         updates.pack_start(self.update_status, False, False, 0)
         box.pack_start(updates, False, False, 0)
 
@@ -3794,3 +4021,12 @@ class App:
             self.async_task(lambda: install_update(package, self.ctx.paths, self.log), installed)
 
         self.async_task(download_update, downloaded)
+
+    def on_doctor_report(self, _widget: Any = None) -> None:
+        try:
+            report = build_doctor_report(self.ctx)
+        except EWTError as exc:
+            self.show_error(str(exc))
+            return
+        self.show_info(describe_doctor_report(report))
+        self.log("Doctor report is read-only; nothing was changed")
