@@ -79,7 +79,7 @@ WINE_FLAVORS = (
     ("wine-staging", "wine-staging", "Wine Staging"),
 )
 
-DISCOVERY_CACHE_VERSION = 9
+DISCOVERY_CACHE_VERSION = 10
 
 
 TOOL_NAMES = (

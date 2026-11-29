@@ -17,7 +17,13 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from elowinetool import __version__  # noqa: E402
-from elowinetool.catalog import MISSING_BINARY, filter_runners, load_catalog, merge_catalog  # noqa: E402
+from elowinetool.catalog import (  # noqa: E402
+    MISSING_BINARY,
+    filter_runners,
+    load_catalog,
+    merge_catalog,
+    variant_key,
+)
 from elowinetool.cli import (  # noqa: E402
     build_parser,
     cmd_backup,
@@ -1519,6 +1525,56 @@ class TestRunnerCatalog(unittest.TestCase):
         self.assertEqual(len(ge_entries), 1)
         self.assertTrue(ge_entries[0].id.startswith("ge-proton11-"))
 
+    def test_custom_proton_families_are_cataloged_and_recommended(self):
+        entries = load_catalog()
+        recommended = [entry for entry in entries if entry.recommended]
+        for prefix in ("proton-cachyos-", "proton-em-", "dw-proton-"):
+            family = [entry for entry in entries if entry.id.startswith(prefix)]
+            self.assertTrue(family, prefix)
+            self.assertTrue(all(entry.type == "proton" for entry in family))
+            self.assertEqual(
+                len([entry for entry in recommended if entry.id.startswith(prefix)]),
+                1,
+                prefix,
+            )
+
+    def test_custom_proton_variant_names_are_canonicalized(self):
+        variants = [
+            Runner(id="proton-chachyos-11", name="Proton ChachyOS 11", type="proton", binary=MISSING_BINARY),
+            Runner(id="proton-em-10", name="Proton EM 10", type="proton", binary=MISSING_BINARY),
+            Runner(id="dw-proton-11", name="DW Proton 11", type="proton", binary=MISSING_BINARY),
+            Runner(id="dwproton-11", name="dwproton-11.0-17", type="proton", binary=MISSING_BINARY),
+        ]
+        self.assertEqual(
+            [variant_key(runner) for runner in variants],
+            ["cachyos", "proton-em", "dw-proton", "dw-proton"],
+        )
+
+    def test_catalog_generator_accepts_requested_family_names(self):
+        import importlib.util
+
+        script = Path(__file__).resolve().parent.parent / "tools/generate_runner_catalog.py"
+        spec = importlib.util.spec_from_file_location("runner_catalog_generator", script)
+        generator = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(generator)
+
+        alias = generator.bottles_runner(
+            "proton-chachyos-1.2", {"Category": "runners"}
+        )
+        self.assertIsNotNone(alias)
+        self.assertEqual(alias["version"], "1.2")
+        self.assertTrue(alias["id"].startswith("proton-cachyos-"))
+
+        with patch.object(
+            generator,
+            "github_tags",
+            return_value=["dwproton-11.0-17", "dwproton-11.0-wip-1"],
+        ):
+            entries = generator.upstream_entries()
+        dw_entries = [entry for entry in entries if entry["id"].startswith("dw-proton-")]
+        self.assertEqual([entry["version"] for entry in dw_entries], ["11.0-17"])
+
     def test_merge_keeps_installed_and_newest_recommended(self):
         installed = [Runner(
             id="caffe-7-10", name="Caffe 7.10", type="caffe",
@@ -1669,6 +1725,28 @@ class TestRunnerCatalog(unittest.TestCase):
             found = next(runner for runner in loaded if runner.id == "missing-wine")
             self.assertFalse(found.enabled)
             self.assertEqual(found.status, "uninstalled")
+
+    def test_discovery_ignores_cache_from_before_catalog_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = Paths(Path(tmp) / "config", Path(tmp) / "data")
+            settings = Settings(paths)
+            discovery = Discovery(settings, paths)
+            cache_file = paths.cache_dir / "runners.json"
+            discovery._save_cache(cache_file, [Runner(
+                id="stale-proton", name="Stale Proton", type="proton",
+                binary=MISSING_BINARY, status="uninstalled",
+            )])
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            cached["cache_version"] = 9
+            cache_file.write_text(json.dumps(cached), encoding="utf-8")
+
+            fresh = [Runner(
+                id="dw-proton-11-0-17", name="DW Proton 11.0-17", type="proton",
+                binary=MISSING_BINARY, status="uninstalled",
+            )]
+            with patch.object(discovery, "scan", return_value=fresh):
+                loaded = discovery.runners()
+            self.assertEqual([runner.id for runner in loaded], ["dw-proton-11-0-17"])
 
     def test_uninstalled_runner_cannot_launch(self):
         runner = Runner(
@@ -3971,6 +4049,38 @@ class TestKnownConfigs(_Tier2Base):
         bad["api_key"] = "nope"
         with self.assertRaisesRegex(EWTError, "credential-like"):
             read_known_config(self._write_source(bad))
+
+    def test_shared_ea_app_config_matches_all_need_for_speed_entries(self):
+        config = self._config_data()
+        config["match"] = {
+            "names": [
+                "EA App",
+                "Need for Speed™ Unbound",
+                "Need for Speed Unbound",
+                "Need for Speed™ Hot Pursuit Remastered",
+                "Need for Speed Hot Pursuit Remastered",
+                "Need for Speed™ Most Wanted",
+                "Need for Speed Most Wanted",
+            ],
+            "slugs": [
+                "ea-app",
+                "need-for-speed-hot-pursuit-remastered",
+                "need-for-speed-most-wanted",
+            ],
+            "runners": ["wine"],
+        }
+        entries = [
+            SimpleNamespace(name="Need for Speed Unbound", slug="ea-app", runner="wine"),
+            SimpleNamespace(name="Need for Speed™ Hot Pursuit Remastered", slug="need-for-speed-hot-pursuit-remastered", runner="wine"),
+            SimpleNamespace(name="Need for Speed Most Wanted", slug="need-for-speed-most-wanted", runner="wine"),
+            SimpleNamespace(name="Some Other Wine Game", slug="other", runner="wine"),
+        ]
+        resolved = resolve_targets(config, entries)
+        self.assertEqual([entry.name for entry in resolved], [
+            "Need for Speed Unbound",
+            "Need for Speed™ Hot Pursuit Remastered",
+            "Need for Speed Most Wanted",
+        ])
 
     def test_import_is_inert_idempotent_and_backed_up(self):
         config = read_known_config(self._write_source(self._config_data()))

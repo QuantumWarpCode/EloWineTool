@@ -103,8 +103,9 @@ def bottles_runner(name: str, meta: dict[str, str]) -> dict | None:
         runner_type = "wine-staging" if staging else "wine"
         label = f"Kron4ek Wine {version}" + (" (Staging)" if staging else "")
         return entry(f"{runner_type}-kron4ek-{version}", label, runner_type, version, source, "Kron4ek Wine build from the Bottles component catalog.")
-    if low.startswith("proton-cachyos-"):
-        version = name[len("proton-cachyos-"):]
+    if low.startswith(("proton-cachyos-", "proton-chachyos-")):
+        prefix = "proton-cachyos-" if low.startswith("proton-cachyos-") else "proton-chachyos-"
+        version = name[len(prefix):]
         return entry(f"proton-cachyos-{version}", f"Proton CachyOS {version}", "proton", version, source, "CachyOS Proton build from the Bottles component catalog.")
     if low.startswith("proton-em-"):
         version = name[len("proton-em-"):]
@@ -144,6 +145,11 @@ def upstream_entries() -> list[dict]:
     for tag in github_tags("GloriousEggroll/proton-ge-custom"):
         if stable(tag, r"GE-Proton\d+-\d+"):
             result.append(entry(tag, tag, "proton-ge", tag[len("GE-Proton"):], "github:proton-ge-custom", "GE-Proton release tag."))
+
+    for tag in github_tags("dawn-winery/dwproton-mirror"):
+        if stable(tag, r"dwproton-\d+\.\d+-\d+"):
+            ver = tag[len("dwproton-"):]
+            result.append(entry(f"dw-proton-{ver}", f"DW Proton {ver}", "proton", ver, "github:dwproton-mirror", "DW Proton release tag from the Dawn Winery GitHub mirror."))
 
     for tag in github_tags("luxtorpeda-dev/luxtorpeda"):
         if stable(tag, r"v?\d+(?:\.\d+)*(?:-\d+)?"):

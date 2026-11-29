@@ -25,7 +25,8 @@ _VERSION_TOKEN = re.compile(r"\bv?(\d+(?:\.\d+)*(?:[a-z]+)?(?:[-_][A-Za-z0-9.]+)
 # Variants that need to be distinguished even when they share a Wine version.
 _VARIANT_MARKERS = (
     "kron4ek", "protosoda", "caffe", "vaniglia", "lutris", "wine-ge",
-    "soda", "cachyos", "proton-em", "experimental", "hotfix", "next", "system",
+    "soda", "cachyos", "proton-em", "dw-proton", "dwproton",
+    "experimental", "hotfix", "next", "system",
 )
 
 # Builds that are not good general-purpose recommendations. Installed versions
@@ -79,6 +80,10 @@ def _variant_key(runner: Runner) -> str:
     if runner.type not in WINE_TYPES | PROTON_TYPES:
         return runner.type
     text = f"{runner.name} {runner.id}".lower()
+    if "cachyos" in text or "chachyos" in text:
+        return "cachyos"
+    if "dw-proton" in text or "dwproton" in text:
+        return "dw-proton"
     for marker in _VARIANT_MARKERS:
         if marker in text:
             return marker
@@ -97,7 +102,10 @@ def _recommendation_group(runner: Runner) -> str:
         for marker, group in (
             ("kron4ek", "proton-kron4ek"),
             ("cachyos", "proton-cachyos"),
+            ("chachyos", "proton-cachyos"),
             ("proton-em", "proton-em"),
+            ("dw-proton", "proton-dw"),
+            ("dwproton", "proton-dw"),
             ("experimental", "proton-experimental"),
             ("hotfix", "proton-hotfix"),
             ("next", "proton-next"),

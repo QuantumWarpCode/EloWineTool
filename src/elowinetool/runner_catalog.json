@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-11-26T05:21:50+00:00",
-  "entry_count": 1222,
+  "generated_at": "2026-11-29T20:33:57+00:00",
+  "entry_count": 1259,
   "entries": [
     {
       "id": "browser-chrome",
@@ -2243,6 +2243,302 @@
       "notes": "PPSSPP release tag."
     },
     {
+      "id": "dw-proton-10-0-10",
+      "name": "DW Proton 10.0-10",
+      "type": "proton",
+      "version": "10.0-10",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-11",
+      "name": "DW Proton 10.0-11",
+      "type": "proton",
+      "version": "10.0-11",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-12",
+      "name": "DW Proton 10.0-12",
+      "type": "proton",
+      "version": "10.0-12",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-13",
+      "name": "DW Proton 10.0-13",
+      "type": "proton",
+      "version": "10.0-13",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-14",
+      "name": "DW Proton 10.0-14",
+      "type": "proton",
+      "version": "10.0-14",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-15",
+      "name": "DW Proton 10.0-15",
+      "type": "proton",
+      "version": "10.0-15",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-16",
+      "name": "DW Proton 10.0-16",
+      "type": "proton",
+      "version": "10.0-16",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-17",
+      "name": "DW Proton 10.0-17",
+      "type": "proton",
+      "version": "10.0-17",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-18",
+      "name": "DW Proton 10.0-18",
+      "type": "proton",
+      "version": "10.0-18",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-19",
+      "name": "DW Proton 10.0-19",
+      "type": "proton",
+      "version": "10.0-19",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-20",
+      "name": "DW Proton 10.0-20",
+      "type": "proton",
+      "version": "10.0-20",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-21",
+      "name": "DW Proton 10.0-21",
+      "type": "proton",
+      "version": "10.0-21",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-22",
+      "name": "DW Proton 10.0-22",
+      "type": "proton",
+      "version": "10.0-22",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-23",
+      "name": "DW Proton 10.0-23",
+      "type": "proton",
+      "version": "10.0-23",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-24",
+      "name": "DW Proton 10.0-24",
+      "type": "proton",
+      "version": "10.0-24",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-25",
+      "name": "DW Proton 10.0-25",
+      "type": "proton",
+      "version": "10.0-25",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-26",
+      "name": "DW Proton 10.0-26",
+      "type": "proton",
+      "version": "10.0-26",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-5",
+      "name": "DW Proton 10.0-5",
+      "type": "proton",
+      "version": "10.0-5",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-6",
+      "name": "DW Proton 10.0-6",
+      "type": "proton",
+      "version": "10.0-6",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-7",
+      "name": "DW Proton 10.0-7",
+      "type": "proton",
+      "version": "10.0-7",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-8",
+      "name": "DW Proton 10.0-8",
+      "type": "proton",
+      "version": "10.0-8",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-10-0-9",
+      "name": "DW Proton 10.0-9",
+      "type": "proton",
+      "version": "10.0-9",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-10",
+      "name": "DW Proton 11.0-10",
+      "type": "proton",
+      "version": "11.0-10",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-11",
+      "name": "DW Proton 11.0-11",
+      "type": "proton",
+      "version": "11.0-11",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-12",
+      "name": "DW Proton 11.0-12",
+      "type": "proton",
+      "version": "11.0-12",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-13",
+      "name": "DW Proton 11.0-13",
+      "type": "proton",
+      "version": "11.0-13",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-14",
+      "name": "DW Proton 11.0-14",
+      "type": "proton",
+      "version": "11.0-14",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-15",
+      "name": "DW Proton 11.0-15",
+      "type": "proton",
+      "version": "11.0-15",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-16",
+      "name": "DW Proton 11.0-16",
+      "type": "proton",
+      "version": "11.0-16",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-17",
+      "name": "DW Proton 11.0-17",
+      "type": "proton",
+      "version": "11.0-17",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-3",
+      "name": "DW Proton 11.0-3",
+      "type": "proton",
+      "version": "11.0-3",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-4",
+      "name": "DW Proton 11.0-4",
+      "type": "proton",
+      "version": "11.0-4",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-5",
+      "name": "DW Proton 11.0-5",
+      "type": "proton",
+      "version": "11.0-5",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-6",
+      "name": "DW Proton 11.0-6",
+      "type": "proton",
+      "version": "11.0-6",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-7",
+      "name": "DW Proton 11.0-7",
+      "type": "proton",
+      "version": "11.0-7",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-8",
+      "name": "DW Proton 11.0-8",
+      "type": "proton",
+      "version": "11.0-8",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
+      "id": "dw-proton-11-0-9",
+      "name": "DW Proton 11.0-9",
+      "type": "proton",
+      "version": "11.0-9",
+      "source": "github:dwproton-mirror",
+      "notes": "DW Proton release tag from the Dawn Winery GitHub mirror."
+    },
+    {
       "id": "proton-kron4ek-10-0-1",
       "name": "Kron4ek Proton 10.0-1",
       "type": "proton",
@@ -2415,14 +2711,6 @@
       "name": "Proton 11.0",
       "type": "proton",
       "version": "11.0",
-      "source": "valve-proton-changelog",
-      "notes": "Official Steam Proton release."
-    },
-    {
-      "id": "proton-11-0-3",
-      "name": "Proton 11.0-3",
-      "type": "proton",
-      "version": "11.0-3",
       "source": "valve-proton-changelog",
       "notes": "Official Steam Proton release."
     },
@@ -2935,6 +3223,14 @@
       "name": "GE-Proton11-14",
       "type": "proton-ge",
       "version": "11-14",
+      "source": "github:proton-ge-custom",
+      "notes": "GE-Proton release tag."
+    },
+    {
+      "id": "ge-proton11-15",
+      "name": "GE-Proton11-15",
+      "type": "proton-ge",
+      "version": "11-15",
       "source": "github:proton-ge-custom",
       "notes": "GE-Proton release tag."
     },

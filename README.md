@@ -57,7 +57,7 @@ sudo apt install python3 python3-gi gir1.2-gtk-3.0
 Install only what you actually need:
 
 - Wine family: Wine, Wine-Gecko, Wine-Mono, winetricks, Bottles components, Lutris Wine, Caffe, Vaniglia, Soda, ProtoSoda, Wine-GE
-- Proton family: Steam Proton, GE-Proton, ProtonUp-Qt, protontricks
+- Proton family: Steam Proton, GE-Proton, Proton CachyOS, Proton EM, DW Proton, ProtonUp-Qt, protontricks
 - Steam tools: Luxtorpeda, SteamTinkerLaunch
 - Emulators/players: RetroArch + libretro cores, Dolphin, PPSSPP, ScummVM, DOSBox, Ruffle, Chromium
 - Android: Waydroid; `libndk` for arm64-only APKs on x86_64
@@ -268,7 +268,7 @@ The bundled catalog lives in `src/elowinetool/runner_catalog.json`. It is genera
 - Catalog-only versions are shown as `uninstalled` and cannot be used until installed externally.
 - `ewt runners available --offline` compares installed runners to the bundled catalog without any network access.
 - The online check reports Wine, GE-Proton and Wine-GE metadata from curated official sources. Wine-GE entries are historical because the upstream project is archived and no longer publishes new builds. One offline source does not fail the whole check, and nothing is written, downloaded, installed or removed.
-- **Show only recommended** keeps one sensible current build per family and hides older/nightly/RC/TKG builds. Steam's rolling Proton channels are kept as distinct current channels.
+- **Show only recommended** keeps one sensible current build per family and hides older/nightly/RC/TKG builds. Steam's rolling Proton channels are kept as distinct current channels, and Proton CachyOS, Proton EM and DW Proton are separate families.
 
 Maintainers can regenerate the catalog with:
 
