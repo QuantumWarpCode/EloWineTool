@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .game_fields import CONTROLLER_BACKENDS, wrapper_override
+from .games import is_game_installed
 from .models import EMULATOR_TYPES, PREFIX_TYPES, PROTON_TYPES, STEAM_TOOL_TYPES, WINE_TYPES, Runner
 from .paths import Paths
 from .prefix_fields import prefix_config_env
@@ -287,6 +288,10 @@ def build_game_command(
     if game.get("metadata_only"):
         raise EWTError(
             "This is a metadata-only installer record; EloWineTool cannot launch it"
+        )
+    if not is_game_installed(game):
+        raise EWTError(
+            f"{game.get('name', 'This game')} is not installed; install it in Steam first"
         )
     if not runner.installed:
         raise EWTError(f"Runner {runner.name} {runner.version} is not installed")

@@ -87,6 +87,7 @@ from elowinetool.games import (  # noqa: E402
     import_apks,
     import_roms,
     import_steam,
+    is_game_installed,
     make_game,
 )
 try:  # PyGObject is GUI-only; the CLI test suite must run without it.
@@ -107,6 +108,14 @@ from elowinetool.launcher import (  # noqa: E402
     runner_env,
 )
 from elowinetool.launcher_config import describe_view, views as launcher_config_views  # noqa: E402
+from elowinetool.steam_owned import (  # noqa: E402
+    OwnedGame,
+    apply_owned_plan,
+    build_owned_plan,
+    detect_steam_id,
+    fetch_owned_games,
+    format_owned_plan,
+)
 from elowinetool.launchers import (  # noqa: E402
     LAUNCHERS,
     METADATA_LAUNCHERS,
@@ -314,6 +323,7 @@ class TestGameConfigFields(unittest.TestCase):
                 id="game",
                 values=[
                     "launch_via_steam=false",
+                    "installed=false",
                     "protontricks=true",
                     'wrappers={"gamescope":"false","gamemode":true}',
                     'env={"DXVK_HUD":"1"}',
@@ -324,6 +334,7 @@ class TestGameConfigFields(unittest.TestCase):
             cmd_games(args, ctx)
             game = store.get_game("game")
             self.assertIs(game["launch_via_steam"], False)
+            self.assertIs(game["installed"], False)
             self.assertIs(game["use_protontricks"], True)
             self.assertIs(game["wrappers"]["gamescope"], False)
             self.assertIs(game["wrappers"]["gamemode"], True)
@@ -1300,7 +1311,8 @@ class TestGuiGameRow(unittest.TestCase):
         self.assertEqual(row[0], "super-hexagon")
         self.assertEqual(row[1], "Super Hexagon")
         self.assertEqual(row[2], "Steam client")
-        self.assertEqual(len(row), 6)
+        self.assertEqual(len(row), 7)
+        self.assertEqual(row[6], "Installed")
 
 
 class TestRunnerFlavors(unittest.TestCase):
@@ -1850,6 +1862,149 @@ class TestSteamImport(unittest.TestCase):
             game = next(iter(store.games().values()))
             self.assertEqual(game["runner_id"], "steam-client")
             self.assertIsNone(game.get("exe"))
+
+
+class TestSteamOwnedMetadata(unittest.TestCase):
+    class _Response:
+        def __init__(self, payload: bytes):
+            self.payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _limit=None):
+            return self.payload
+
+    class _Opener:
+        def __init__(self, payload: bytes):
+            self.response = TestSteamOwnedMetadata._Response(payload)
+            self.request = None
+            self.timeout = None
+
+        def open(self, request, timeout=None):
+            self.request = request
+            self.timeout = timeout
+            return self.response
+
+    def test_fetch_sends_key_as_header_and_never_executes_anything(self):
+        payload = json.dumps({
+            "response": {"games": [
+                {"appid": 100, "name": "Installed Game", "playtime_forever": 60},
+                {"appid": 200, "name": "Owned Game", "playtime_forever": 0},
+                {"appid": 300, "name": "Steam Linux Runtime", "playtime_forever": 0},
+            ]},
+        }).encode()
+        opener = self._Opener(payload)
+        with patch("subprocess.Popen") as popen:
+            owned = fetch_owned_games(
+                "secret-key", "76561198000000000", timeout=3, opener=opener,
+            )
+        self.assertEqual(
+            [(item.appid, item.name) for item in owned],
+            [("100", "Installed Game"), ("200", "Owned Game")],
+        )
+        self.assertNotIn("secret-key", opener.request.full_url)
+        self.assertEqual(opener.request.get_header("X-webapi-key"), "secret-key")
+        self.assertEqual(opener.timeout, 3)
+        self.assertIn("include_played_free_games=1", opener.request.full_url)
+        popen.assert_not_called()
+
+    def test_fetch_rejects_oversized_response(self):
+        opener = self._Opener(b"x" * (4 * 1024 * 1024 + 1))
+        with self.assertRaisesRegex(EWTError, "too large"):
+            fetch_owned_games("secret-key", "76561198000000000", opener=opener)
+
+    def test_detect_steam_id_prefers_most_recent_login(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "steam"
+            (root / "config").mkdir(parents=True)
+            (root / "loginusers.vdf").write_text(
+                '"loginusers.vdf"\n{\n'
+                '  "users"\n  {\n'
+                '    "76561198000000001" { "AccountName" "old" "Timestamp" "100" }\n'
+                '    "76561198000000002" { "AccountName" "new" "Timestamp" "900" }\n'
+                '  }\n}\n',
+                encoding="utf-8",
+            )
+            with patch("elowinetool.steam_owned.find_steam_roots", return_value=[root]):
+                self.assertEqual(detect_steam_id(), "76561198000000002")
+
+    def test_plan_previews_installed_and_uninstalled_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Paths(Path(tmp) / "config", Path(tmp) / "data"))
+            runner = Runner(
+                id="steam-client", name="Steam client", type="steam",
+                binary=Path("/usr/bin/steam"),
+            )
+            owned = [
+                OwnedGame("100", "Installed Game"),
+                OwnedGame("200", "Owned Game"),
+            ]
+            plan = build_owned_plan(store, owned, [runner], {"100"})
+            self.assertEqual([entry.action for entry in plan], ["create", "create"])
+            self.assertEqual([entry.installed for entry in plan], [True, False])
+            self.assertIs(plan[0].game["installed"], True)
+            self.assertIs(plan[1].game["installed"], False)
+            self.assertEqual(plan[1].game["runner_id"], "steam-client")
+            self.assertEqual(plan[1].game["source"], "steam-owned")
+            preview = format_owned_plan(plan, len(owned))
+            self.assertIn("not installed locally", preview)
+            self.assertIn("Preview only", preview)
+            created, updated = apply_owned_plan(store, plan)
+            self.assertEqual((created, updated), (2, 0))
+            self.assertEqual(len(store.games()), 2)
+
+    def test_missing_local_manifests_do_not_mark_existing_games_uninstalled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Paths(Path(tmp) / "config", Path(tmp) / "data"))
+            store.add_game(make_game(
+                "Existing Steam Game", source="steam", steam_appid="100",
+            ))
+            with patch("elowinetool.steam_owned.local_installed_appids", return_value=set()):
+                plan = build_owned_plan(store, [OwnedGame("100", "Existing Steam Game")])
+            self.assertEqual(plan, [])
+
+    def test_cli_requires_confirmation_before_saving_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Paths(Path(tmp) / "config", Path(tmp) / "data"))
+            emitted: list[Any] = []
+            ctx = SimpleNamespace(
+                store=store, runners=[],
+                emit=lambda data, message: emitted.append((data, message)),
+            )
+            args = SimpleNamespace(
+                action="import-steam-owned", steam_id="76561198000000000",
+                api_key="secret-key", timeout=1, yes=False,
+            )
+            owned = [OwnedGame("200", "Owned Game")]
+            with patch("elowinetool.cli.fetch_owned_games", return_value=owned), \
+                    patch("elowinetool.steam_owned.local_installed_appids", return_value=set()):
+                cmd_games(args, ctx)
+            self.assertEqual(store.games(), {})
+            self.assertNotIn("secret-key", json.dumps(emitted))
+            args.yes = True
+            with patch("elowinetool.cli.fetch_owned_games", return_value=owned), \
+                    patch("elowinetool.steam_owned.local_installed_appids", return_value=set()):
+                cmd_games(args, ctx)
+            self.assertEqual(len(store.games()), 1)
+
+    def test_not_installed_games_cannot_be_launched(self):
+        runner = Runner(
+            id="steam-client", name="Steam client", type="steam",
+            binary=Path("/usr/bin/steam"),
+        )
+        settings = Settings(Paths(Path("/tmp/ewt-owned"), Path("/tmp/ewt-owned-data")))
+        game = make_game(
+            "Owned Game", runner_id="steam-client", source="steam-owned",
+            steam_appid="200", launch_via_steam=True, installed=False,
+        )
+        with self.assertRaisesRegex(EWTError, "not installed"):
+            build_game_command(game, runner, None, settings, {})
+        self.assertTrue(is_game_installed(make_game("Legacy", exe="/game.exe")))
+        self.assertFalse(is_game_installed({"name": "Legacy", "installed": "false"}))
 
 
 class TestNativeDetection(unittest.TestCase):

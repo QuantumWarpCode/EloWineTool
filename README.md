@@ -173,7 +173,7 @@ ewt --json games list
 | Prefix EXE | `ewt prefixes run <prefix-id> /path/game.exe --args=--windowed --dry-run`, `ewt prefixes run <prefix-id> /path/game.exe --no-wait`, `ewt prefixes shortcut <prefix-id> /path/game.exe --name "My Game"` |
 | Games | `ewt games list`, `ewt games add "My Game" --exe /path/game.exe --runner wine-system`, `ewt games edit <id> protontricks=true`, `ewt games edit <id> 'controller={"backend":"steam-input","notes":"Use community profile"}'`, `ewt games controller <id>`, `ewt games info <id>`, `ewt games remove <id>` |
 | Protontricks | `ewt protontricks verbs <game-id> d3dx9 vcrun2022 --dry-run`, `ewt protontricks verbs <game-id> --set <set-id> --yes`, `ewt protontricks launch <game-id> --dry-run`, `ewt protontricks launch <game-id> --exe /path/game.exe --yes` |
-| Import/scan | `ewt games import-steam`, `ewt games import-launchers`, `ewt games import-minecraft`, `ewt games import-roms ~/ROMs`, `ewt games import-apks ~/Downloads`, `ewt games scan ~/Games/Wine` |
+| Import/scan | `ewt games import-steam`, `ewt games import-steam-owned`, `ewt games list --installed-only`, `ewt games import-launchers`, `ewt games import-minecraft`, `ewt games import-roms ~/ROMs`, `ewt games import-apks ~/Downloads`, `ewt games scan ~/Games/Wine` |
 | Launch | `ewt games launch <id> --dry-run`, `ewt games launch <id>`, `ewt games launch <id> --no-wait`, `ewt games desktop <id>` |
 | Steam options | `ewt games steam-launch-options <id>`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%' --dry-run`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%' --yes` |
 | Lutris config | `ewt lutris list`, `ewt lutris info <id>`, `ewt lutris edit <id> dxvk=false --dry-run`, `ewt lutris edit <id> wine_version=GE-Proton --yes` |
@@ -195,8 +195,8 @@ External config writes to Steam, Lutris, prefix drive mappings, performance prof
 
 `ewt gui` opens these tabs:
 
-- **Home** — cover grid; double-click a cover to launch, or right-click it for a **Launch** / **Edit** menu.
-- **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. The edit dialog shows only settings relevant to the selected runner: Steam app IDs for Steam games, prefixes for Wine/Proton, RetroArch cores for RetroArch, Android fields for Waydroid/Lepton, and launcher handoffs for imported launcher entries. Steam Proton games also get a **Protontricks verbs** field directly in that dialog; Gamescope-relevant games get **Controller profile** notes. Hidden fields keep their stored values.
+- **Home** — cover grid; double-click a cover to launch, or right-click it for a **Launch** / **Edit** menu. **Show only installed** is checked by default; untick it to see owned-but-not-installed Steam games.
+- **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. **Steam owned** opens a browser-assisted Web API key prompt and previews changes before saving metadata. **Show only installed** is checked by default and mirrors the Home filter; the **Status** column marks not-installed entries. The edit dialog shows only settings relevant to the selected runner: Steam app IDs for Steam games, prefixes for Wine/Proton, RetroArch cores for RetroArch, Android fields for Waydroid/Lepton, and launcher handoffs for imported launcher entries. Steam Proton games also get a **Protontricks verbs** field directly in that dialog; Gamescope-relevant games get **Controller profile** notes. Hidden fields keep their stored values.
 - **Launchers** — inventory of launcher apps/storefront clients with metadata import. Individual games are not listed here; import them into **Games** instead. Native GOG Galaxy, Epic, EA App and Ubisoft Connect entries are marked **Metadata only** and cannot be launched here.
 - **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters, plus a read-only **Check available** action.
 - **Prefixes** — a **Prefixes** page with prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser**, **Run EXE** and **Shortcut** for managed prefixes, plus **Templates**, **Health** (read-only diagnostics), **Programs**, **Drives** and **Backup** sub-tabs.
@@ -279,6 +279,21 @@ ewt games import-steam
 ewt games launch <steam-game-id> --dry-run
 # <steam-path> steam://rungameid/<appid>
 ```
+
+### Owned but not installed games
+
+Steam does not expose a personal OAuth flow for Web API keys, and the Steam client does not provide a reusable key for other apps. To list your full owned library, open <https://steamcommunity.com/dev/apikey> in your browser, sign in, request a key, and paste it into EloWineTool. The key is sent only to `api.steampowered.com` as an `x-webapi-key` header; it is masked in the GUI, never written to disk, and never logged. The SteamID64 is suggested from local `loginusers.vdf` data when available, or you can enter it manually.
+
+```sh
+# Set EWT_STEAM_API_KEY first so the key is not placed in command arguments.
+# This opens a preview only; nothing is saved.
+ewt games import-steam-owned --steam-id 76561198000000000
+# After reviewing the preview:
+ewt games import-steam-owned --yes
+ewt games list --installed-only
+```
+
+The import creates inert Steam metadata records, marking entries with no local `appmanifest` as **Not installed**. It never installs, downloads, or changes anything in Steam; not-installed records cannot be launched until Steam installs them and local library metadata is refreshed. Valve's `GetOwnedGames` endpoint requires game details to be publicly visible; free or family-shared titles may depend on API flags and privacy settings.
 
 Game arguments are forwarded with `steam -applaunch <appid> <args>` when set. Put Gamescope in Steam's own per-game Launch Options, not in EloWineTool's process wrapper:
 

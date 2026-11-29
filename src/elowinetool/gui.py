@@ -31,7 +31,15 @@ from .drive_manager import (
 from .fixes import apply_fix, load_recipes, open_recipe_in_editor, revert_fix, scan_fixes_dir
 from .game_editor import relevant_game_fields
 from .game_fields import build_game_changes, game_config_values, parse_bool
-from .games import ensure_game_prefix, import_apks, import_roms, import_steam, make_game, scan_for_games
+from .games import (
+    ensure_game_prefix,
+    import_apks,
+    import_roms,
+    import_steam,
+    is_game_installed,
+    make_game,
+    scan_for_games,
+)
 from .installer_metadata import inspect_script, summarize_install_scripts
 from .launcher import build_game_command, expected_steam_launch_options, launch, run_prefix_tool
 from .launcher_config import describe_view, views as launcher_config_views
@@ -81,6 +89,14 @@ from .steam_config import (
     propose_changes as propose_steam_changes,
     propose_mapping_changes as propose_steam_mapping_changes,
 )
+from .steam_owned import (
+    API_KEY_URL,
+    apply_owned_plan,
+    build_owned_plan,
+    detect_steam_id,
+    fetch_owned_games,
+    format_owned_plan,
+)
 from .updater import UpdatePackage, UpdateResult, download_update, install_update
 from .utils import (
     EWTError,
@@ -115,6 +131,7 @@ def game_row(game: dict[str, Any], runner: Runner | None) -> list[str]:
         game.get("prefix_id") or "-",
         target,
         game.get("source", ""),
+        "Installed" if is_game_installed(game) else "Not installed",
     ]
 
 
@@ -419,6 +436,10 @@ class App:
             ),
             False, False, 0,
         )
+        self.home_installed_filter = Gtk.CheckButton(label="Show only installed")
+        self.home_installed_filter.set_active(True)
+        self.home_installed_filter.connect("toggled", self.on_game_installed_filter_changed)
+        box.pack_start(self.home_installed_filter, False, False, 0)
         box.pack_start(scrolled, True, True, 0)
         self.notebook.append_page(box, Gtk.Label(label="Home"))
 
@@ -435,12 +456,15 @@ class App:
     def refresh_home(self) -> None:
         self.home_store.clear()
         pending: list[dict[str, Any]] = []
+        installed_only = self.home_installed_filter.get_active()
         for game in self.ctx.store.games().values():
+            if installed_only and not is_game_installed(game):
+                continue
             path = cover_path(game, self.ctx.paths)
             self.home_store.append([
                 game["id"], game["name"], self._cover_pixbuf(path) or self.home_placeholder,
             ])
-            if not path:
+            if not path and is_game_installed(game):
                 pending.append(game)
         if not pending:
             return
@@ -495,8 +519,8 @@ class App:
         # Column 0 holds the stable game ID; keep it hidden so handlers never
         # confuse a display name with a lookup key.
         self.games_store, games_view = self.make_tree(
-            ["ID", "Name", "Runner", "Prefix", "Target", "Source"],
-            [str, str, str, str, str, str],
+            ["ID", "Name", "Runner", "Prefix", "Target", "Source", "Status"],
+            [str, str, str, str, str, str, str],
         )
         games_view.get_column(0).set_visible(False)
         games_view.connect("row-activated", lambda *_: self.on_launch_game(None))
@@ -509,18 +533,41 @@ class App:
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         for label, callback in (
             ("Add", self.on_add_game), ("Edit", self.on_edit_game), ("Launch", self.on_launch_game),
+            ("Steam owned", self.on_import_steam_owned),
             ("Desktop entry", self.on_desktop_entry), ("Remove", self.on_remove_game),
         ):
             toolbar.pack_start(self.button(label, callback), False, False, 0)
         box.pack_start(toolbar, False, False, 0)
+        self.games_installed_filter = Gtk.CheckButton(label="Show only installed")
+        self.games_installed_filter.set_active(True)
+        self.games_installed_filter.connect("toggled", self.on_game_installed_filter_changed)
+        box.pack_start(self.games_installed_filter, False, False, 0)
         box.pack_start(scrolled, True, True, 0)
         self.notebook.append_page(box, Gtk.Label(label="Games"))
 
     def refresh_games(self) -> None:
         self.games_store.clear()
+        installed_only = self.games_installed_filter.get_active()
         for game in self.ctx.store.games().values():
+            if installed_only and not is_game_installed(game):
+                continue
             runner = next((r for r in self.ctx.runners if r.id == game.get("runner_id")), None)
             self.games_store.append(game_row(game, runner))
+
+    def on_game_installed_filter_changed(self, widget: Any = None) -> None:
+        """Keep Home and Games filters together when either checkbox changes."""
+        if getattr(self, "_syncing_installed_filter", False):
+            return
+        active = bool(widget.get_active()) if widget is not None else True
+        self._syncing_installed_filter = True
+        try:
+            for checkbox in (self.home_installed_filter, self.games_installed_filter):
+                if checkbox.get_active() != active:
+                    checkbox.set_active(active)
+        finally:
+            self._syncing_installed_filter = False
+        self.refresh_home()
+        self.refresh_games()
 
     def _game_dialog(self, game: dict[str, Any] | None = None) -> Any:
         Gtk = self.Gtk
@@ -844,6 +891,12 @@ class App:
         game = self.ctx.store.get_game(game_id)
         if not game:
             return
+        if not is_game_installed(game):
+            self.show_error(
+                f"{game['name']} is not installed. Install it in Steam, then refresh "
+                "the Steam library metadata."
+            )
+            return
         runner = next((r for r in self.ctx.runners if r.id == game.get("runner_id")), None)
         if not runner:
             self.show_error("No runner configured for this game")
@@ -911,7 +964,11 @@ class App:
             return
         game = self.ctx.store.get_game(row[0])
         if game:
-            path = create_desktop_entry(game, self.ctx.paths)
+            try:
+                path = create_desktop_entry(game, self.ctx.paths)
+            except EWTError as exc:
+                self.show_error(exc)
+                return
             self.log(f"Desktop entry: {path}")
 
     def on_import_steam(self, _widget: Any = None) -> None:
@@ -921,6 +978,77 @@ class App:
             self.GLib.idle_add(self.refresh_games)
 
         self.async_task(task)
+
+    def on_import_steam_owned(self, _widget: Any = None) -> None:
+        """Prompt for a browser-obtained Steam key and preview owned games."""
+        Gtk = self.Gtk
+        dialog = Gtk.Dialog(
+            title="Import owned Steam games", transient_for=self.window, modal=True,
+        )
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+        )
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
+        dialog.get_content_area().add(grid)
+        note = Gtk.Label(
+            label=(
+                "Creates inert metadata records for owned Steam games that are "
+                "not installed. The key is not saved or shown in logs."
+            ),
+            wrap=True,
+        )
+        grid.attach(note, 0, 0, 2, 1)
+        grid.attach(Gtk.Label(label="SteamID64", xalign=1.0), 0, 1, 1, 1)
+        steam_entry = Gtk.Entry(text=detect_steam_id() or "")
+        grid.attach(steam_entry, 1, 1, 1, 1)
+        grid.attach(Gtk.Label(label="Web API key", xalign=1.0), 0, 2, 1, 1)
+        key_entry = Gtk.Entry()
+        key_entry.set_visibility(False)
+        grid.attach(key_entry, 1, 2, 1, 1)
+        grid.attach(
+            Gtk.LinkButton(uri=API_KEY_URL, label="Open Steam Web API key page"),
+            0, 3, 2, 1,
+        )
+        dialog.show_all()
+        result = dialog.run()
+        steam_id = steam_entry.get_text().strip()
+        api_key = key_entry.get_text().strip()
+        dialog.destroy()
+        if result != Gtk.ResponseType.OK:
+            return
+        if not steam_id:
+            self.show_error("Enter your SteamID64 or log into Steam first.")
+            return
+        if not api_key:
+            self.show_error(f"Paste a Web API key from {API_KEY_URL}.")
+            return
+
+        def task() -> list[Any]:
+            return fetch_owned_games(api_key, steam_id)
+
+        def done(owned: list[Any] | None) -> None:
+            if owned is None:
+                return
+            plan = build_owned_plan(self.ctx.store, owned, self.ctx.runners)
+            preview = format_owned_plan(plan, len(owned))
+            confirm = Gtk.MessageDialog(
+                transient_for=self.window, flags=0,
+                message_type=Gtk.MessageType.QUESTION,
+                buttons=Gtk.ButtonsType.OK_CANCEL,
+                text=preview + "\n\nSave these metadata records?",
+            )
+            response = confirm.run()
+            confirm.destroy()
+            if response != Gtk.ResponseType.OK:
+                self.log("Steam owned-metadata import cancelled")
+                return
+            created, updated = apply_owned_plan(self.ctx.store, plan)
+            self.log(f"Steam owned metadata: {created} added, {updated} updated")
+            self.refresh_home()
+            self.refresh_games()
+
+        self.async_task(task, done)
 
     def _directory_dialog(self, title: str) -> str | None:
         dialog = self.Gtk.FileChooserDialog(

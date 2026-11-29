@@ -108,7 +108,7 @@ def parse_launch_command(value: Any) -> list[str]:
 
 def parse_edit_value(key: str, value: Any) -> Any:
     """Convert one ``games edit key=value`` argument to its stored type."""
-    if key in {"launch_via_steam", "protontricks"}:
+    if key in {"launch_via_steam", "protontricks", "installed"}:
         return parse_bool(value, key)
     if key in {"env", "wrappers"}:
         parsed = _parse_object(value, key) if isinstance(value, str) else value

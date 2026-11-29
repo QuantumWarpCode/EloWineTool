@@ -103,6 +103,7 @@ def make_game(
         "launch_via_steam": False,
         "use_protontricks": False,
         "metadata_only": False,
+        "installed": True,
         "fixes": [],
         "source": source,
         "notes": "",
@@ -110,6 +111,14 @@ def make_game(
     }
     game.update(kwargs)
     return game
+
+
+def is_game_installed(game: dict[str, Any] | None) -> bool:
+    """Whether a game is locally installed; older records default to installed."""
+    raw = (game or {}).get("installed", True)
+    if isinstance(raw, str):
+        return raw.strip().lower() not in {"0", "false", "no", "off", ""}
+    return raw is not False
 
 
 def pick_runner(runners: list[Runner], settings: Settings) -> str | None:
@@ -350,7 +359,9 @@ def import_steam(store: Store, settings: Settings, runners: list[Runner]) -> tup
             )
             existing = by_appid.get(appid)
             if existing:
-                changes: dict[str, Any] = {"name": name, "launch_via_steam": True}
+                changes: dict[str, Any] = {
+                    "name": name, "launch_via_steam": True, "installed": True,
+                }
                 if reference_exe and not existing.get("exe"):
                     changes["exe"] = reference_exe
                 # Correct entries previously misclassified as Steam/native handoffs

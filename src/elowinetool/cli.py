@@ -46,6 +46,7 @@ from .games import (
     import_apks,
     import_roms,
     import_steam,
+    is_game_installed,
     make_game,
     pick_runner,
     scan_for_games,
@@ -102,6 +103,15 @@ from .protontricks import (
 )
 from .settings import Settings
 from .steam_config import apply_options as apply_steam_options, propose_changes as propose_steam_changes
+from .steam_owned import (
+    API_KEY_URL,
+    DEFAULT_TIMEOUT,
+    apply_owned_plan,
+    build_owned_plan,
+    detect_steam_id,
+    fetch_owned_games,
+    format_owned_plan,
+)
 from .store import Store
 from .winetricks import apply_verbs, describe_apply, list_verbs, normalize_verbs, save_verb_set
 from .utils import (
@@ -641,6 +651,8 @@ def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
     action = args.action
     if action == "list":
         games = list(ctx.store.games().values())
+        if getattr(args, "installed_only", False):
+            games = [game for game in games if is_game_installed(game)]
         ctx.emit(games, lambda: format_table(
             ["ID", "NAME", "RUNNER", "PREFIX", "SOURCE", "EXECUTABLE"],
             [(g["id"], g["name"], g.get("runner_id") or "-", g.get("prefix_id") or "-", g.get("source", ""), g.get("exe") or g.get("rom") or g.get("apk") or "-") for g in games],
@@ -683,6 +695,31 @@ def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
     elif action == "import-steam":
         created, updated = import_steam(ctx.store, ctx.settings, ctx.runners)
         ctx.emit({"created": created, "updated": updated}, f"Steam import: {created} new, {updated} updated.")
+    elif action == "import-steam-owned":
+        api_key = args.api_key or os.environ.get("EWT_STEAM_API_KEY", "")
+        steam_id = args.steam_id or detect_steam_id()
+        if not steam_id:
+            raise EWTError(
+                "No SteamID64 available. Pass --steam-id, or let EloWineTool "
+                "read it from local Steam login data."
+            )
+        owned = fetch_owned_games(api_key, steam_id, timeout=args.timeout)
+        plan = build_owned_plan(ctx.store, owned, ctx.runners)
+        preview = format_owned_plan(plan, len(owned))
+        ctx.emit({
+            "owned": [item.to_dict() for item in owned],
+            "changes": [entry.to_dict() for entry in plan],
+            "read_only": not args.yes,
+            "preview": preview,
+            "api_key_source": "argument" if args.api_key else "environment" if api_key else "none",
+        }, preview)
+        if not args.yes:
+            return
+        created, updated = apply_owned_plan(ctx.store, plan)
+        ctx.emit(
+            {"created": created, "updated": updated},
+            format_owned_plan(plan, len(owned), applied=True),
+        )
     elif action == "import-roms":
         count = import_roms(
             ctx.store, ctx.settings, ctx.runners, args.directories,
@@ -1149,6 +1186,8 @@ def cmd_lutris(args: argparse.Namespace, ctx: Context) -> None:
 
 
 def create_desktop_entry(game: dict[str, Any], paths: Paths) -> Path:
+    if not is_game_installed(game):
+        raise EWTError("Cannot create a desktop entry for a game that is not installed")
     entry = paths.desktop_dir / f"ewt-{game['id']}.desktop"
     name = str(game["name"]).replace("\n", " ").replace("\r", " ")
     entry.write_text(
@@ -1372,7 +1411,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     games = sub.add_parser("games", help="manage and launch games")
     games_sub = games.add_subparsers(dest="action", required=True)
-    games_sub.add_parser("list")
+    g_list = games_sub.add_parser("list")
+    g_list.add_argument(
+        "--installed-only", action="store_true", help="hide owned games that are not installed",
+    )
     g_add = games_sub.add_parser("add")
     g_add.add_argument("name"); g_add.add_argument("--exe"); g_add.add_argument("--rom"); g_add.add_argument("--apk")
     g_add.add_argument("--runner"); g_add.add_argument("--steam-appid"); g_add.add_argument("--game-args", dest="game_args"); g_add.add_argument("--workdir"); g_add.add_argument("--core"); g_add.add_argument("--notes")
@@ -1381,6 +1423,16 @@ def build_parser() -> argparse.ArgumentParser:
     g_remove = games_sub.add_parser("remove"); g_remove.add_argument("id")
     g_scan = games_sub.add_parser("scan"); g_scan.add_argument("directory")
     games_sub.add_parser("import-steam")
+    g_owned = games_sub.add_parser(
+        "import-steam-owned",
+        help=f"preview/import owned Steam game metadata (get a key at {API_KEY_URL})",
+    )
+    g_owned.add_argument("--steam-id", help="SteamID64; auto-detected from local Steam data when possible")
+    g_owned.add_argument(
+        "--api-key", help=f"Steam Web API key from {API_KEY_URL}; defaults to EWT_STEAM_API_KEY",
+    )
+    g_owned.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    g_owned.add_argument("--yes", action="store_true", help="confirm the previewed metadata import")
     g_roms = games_sub.add_parser("import-roms"); g_roms.add_argument("directories", nargs="*")
     g_apks = games_sub.add_parser("import-apks"); g_apks.add_argument("directories", nargs="*")
     g_launchers = games_sub.add_parser("import-launchers")
