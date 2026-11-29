@@ -247,7 +247,7 @@ Protontricks is not bundled or installed by EloWineTool. It is used only when `p
 
 `ewt profiles export <target>` writes a portable JSON profile of games, prefixes, verb sets, templates and preferences. Personal paths and credential-like fields are scrubbed, and exports are refused inside the repository. `ewt profiles import <source>` is additive: existing records keep their IDs, preferences are untouched, and the library state is backed up first.
 
-Known configs are a second portable format for shareable launcher fixes. `elowinetool-known-config` v1 files use a generic `launcher`, `match` and `settings` shape; the current adapter is Lutris. Imports refuse secrets and absolute paths, store only inert metadata and back up the library state. Local config files are discovered only when `ewt known-configs apply <id>` runs: `match.names`, `match.slugs` and `match.runners` are combined with AND logic, while entries inside each list are alternatives. Lutris settings support `wine_version`, `dxvk`, `vkd3d`, `fsync`, `esync` and `env`. Applying reuses the Lutris config bridge, so every matched file is previewed, backed up and confirmed before it changes. Use `ewt known-configs info <id>` for a read-only match summary and `ewt known-configs apply <id> --dry-run` to inspect the exact local diff.
+Known configs are a second portable format for shareable launcher fixes. `elowinetool-known-config` v1 files use a generic `launcher`, `match` and `settings` shape; adapters exist for Lutris and Steam compatibility-tool mappings. Imports refuse secrets and absolute paths, store only inert metadata and back up the library state. Local config files are discovered only when `ewt known-configs apply <id>` runs: match groups are combined with AND logic, while entries inside each group are alternatives. Lutris supports `match.names`, `match.slugs`, `match.runners` and settings `wine_version`, `dxvk`, `vkd3d`, `fsync`, `esync`, `env`; Steam supports `match.names`, `match.appids` and the `compat_tool` setting. Applying reuses the config bridge, so every matched file is previewed, backed up and confirmed before it changes. Use `ewt known-configs info <id>` for a read-only match summary and `ewt known-configs apply <id> --dry-run` to inspect the exact local diff.
 
 `ewt fixes suggest --prefix <id>` (or **Fixes → Suggest fixes for selection** in the GUI) offers advisory verbs and fixes based on the current game or prefix selection and local metadata. It never installs anything; use the existing verb and fix flows, which keep their dry-run and confirmation steps, to act on a suggestion.
 
@@ -606,6 +606,7 @@ src/elowinetool/
   prefixes.py                      prefix lifecycle
   prefix_fields.py                 prefix settings fields
   steam_config.py                  backed-up Steam Launch Options edits
+  steam_compat.py                  backed-up Steam Proton mapping edits
   winetricks.py                    verb browser and saved verb sets
   fix_catalog.py                   curated fix definitions
   fixes.py                         recipe refresh/application

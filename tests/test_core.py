@@ -214,6 +214,7 @@ from elowinetool.program_inventory import (  # noqa: E402
     program_game,
     scan_programs,
 )
+from elowinetool import steam_compat  # noqa: E402
 from elowinetool.steam_config import apply_options, propose_changes, propose_mapping_changes  # noqa: E402
 from elowinetool.settings import Settings  # noqa: E402
 from elowinetool.store import Store  # noqa: E402
@@ -3717,6 +3718,121 @@ class TestKnownConfigs(_Tier2Base):
                 fresh = list_lutris_configs()
                 self.assertTrue(already_satisfied(fresh[0], config))
                 self.assertEqual(build_changes(config, fresh), [])
+
+    def _steam_config_data(self) -> dict[str, Any]:
+        data = self._config_data()
+        data.update({
+            "id": "steam-civ-vi-proton-experimental",
+            "name": "Sid Meier's Civilization VI on Proton Experimental",
+            "description": "Forces Proton Experimental instead of the outdated native Linux binary.",
+            "launcher": "steam",
+            "match": {
+                "appids": ["289070"],
+                "names": ["Sid Meier's Civilization VI"],
+            },
+            "settings": {"compat_tool": "proton_experimental"},
+        })
+        return data
+
+    def _steam_root(self, include_app: bool = True) -> tuple[Path, Path]:
+        label = "with-app" if include_app else "new-app"
+        root = self.root / f"steam-{label}"
+        (root / "config").mkdir(parents=True)
+        (root / "steamapps").mkdir(parents=True)
+        (root / "steamapps" / "appmanifest_289070.acf").write_text(
+            '"AppState"\n{\n'
+            '\t"appid"\t\t"289070"\n'
+            "\t\"name\"\t\t\"Sid Meier's Civilization VI\"\n"
+            '\t"installdir"\t\t"Civ6"\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        config_text = (
+            '"InstallConfigStore"\n{\n'
+            '\t"Software"\n\t{\n'
+            '\t\t"Valve"\n\t\t{\n'
+            '\t\t\t"Steam"\n\t\t\t{\n'
+            '\t\t\t\t"CompatToolMapping"\n\t\t\t\t{\n'
+            '\t\t\t\t\t"0"\n\t\t\t\t\t{\n'
+            '\t\t\t\t\t\t"name"\t\t"proton_experimental"\n'
+            '\t\t\t\t\t\t"config"\t\t""\n'
+            '\t\t\t\t\t\t"priority"\t\t"75"\n'
+            '\t\t\t\t\t}\n'
+        )
+        if include_app:
+            config_text += (
+                '\t\t\t\t\t"289070"\n\t\t\t\t\t{\n'
+                '\t\t\t\t\t\t"name"\t\t""\n'
+                '\t\t\t\t\t\t"config"\t\t""\n'
+                '\t\t\t\t\t\t"priority"\t\t"0"\n'
+                '\t\t\t\t\t}\n'
+            )
+        config_text += '\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n'
+        config = root / "config" / "config.vdf"
+        config.write_text(config_text, encoding="utf-8")
+        return root, config
+
+    def test_read_accepts_steam_record_and_rejects_wrong_keys(self):
+        config = read_known_config(self._write_source(self._steam_config_data()))
+        self.assertEqual(config["launcher"], "steam")
+        self.assertEqual(config["settings"]["compat_tool"], "proton_experimental")
+
+        bad = self._steam_config_data()
+        bad["match"]["slugs"] = ["civ6"]
+        with self.assertRaisesRegex(EWTError, "Unsupported steam known config match keys"):
+            read_known_config(self._write_source(bad))
+
+        bad = self._steam_config_data()
+        bad["settings"] = {"wine_version": "GE-Proton11-14-x86_64"}
+        with self.assertRaisesRegex(EWTError, "Unsupported steam known config settings"):
+            read_known_config(self._write_source(bad))
+
+        bad = self._steam_config_data()
+        bad["settings"]["compat_tool"] = "   "
+        with self.assertRaisesRegex(EWTError, "non-empty string"):
+            read_known_config(self._write_source(bad))
+
+    def test_steam_apply_pins_existing_and_missing_app_mappings(self):
+        config = read_known_config(self._write_source(self._steam_config_data()))
+        for include_app in (True, False):
+            with self.subTest(include_app=include_app):
+                root, config_file = self._steam_root(include_app)
+                entries = steam_compat.list_entries([root])
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(len(resolve_targets(config, entries)), 1)
+                changes = build_changes(config, entries)
+                preview = apply_preview(config, changes)
+                self.assertIn('"proton_experimental"', preview)
+                self.assertIn('"250"', preview)
+                report = apply_known_config(config, changes, confirm=lambda _: True)
+                self.assertEqual(report.updated, [config_file])
+                self.assertEqual(len(report.backups), 1)
+                fresh = steam_compat.list_entries([root])[0]
+                self.assertEqual(fresh.compat_tool, "proton_experimental")
+                self.assertEqual(fresh.priority, steam_compat.FORCED_PRIORITY)
+                self.assertTrue(already_satisfied(fresh, config))
+                self.assertEqual(build_changes(config, [fresh]), [])
+
+    def test_cli_steam_info_and_dry_run_are_read_only(self):
+        config = read_known_config(self._write_source(self._steam_config_data()))
+        self.assertTrue(import_known_config(config, self.store, self.paths)["imported"])
+        root, config_file = self._steam_root()
+        entries = steam_compat.list_entries([root])
+        emitted: list[dict[str, Any]] = []
+        ctx = SimpleNamespace(
+            store=self.store,
+            paths=self.paths,
+            emit=lambda data, _text: emitted.append(data),
+        )
+        before = config_file.read_bytes()
+        with patch("elowinetool.known_configs.steam_compat.list_entries", return_value=entries):
+            cmd_known_configs(SimpleNamespace(action="info", id=config["id"]), ctx)
+            cmd_known_configs(
+                SimpleNamespace(action="apply", id=config["id"], dry_run=True, yes=False), ctx
+            )
+        self.assertEqual(config_file.read_bytes(), before)
+        self.assertEqual(emitted[0]["matches"][0]["appid"], "289070")
+        self.assertIn('"proton_experimental"', emitted[1]["preview"])
 
     def test_cli_info_and_dry_run_are_read_only(self):
         config = read_known_config(self._write_source(self._config_data()))

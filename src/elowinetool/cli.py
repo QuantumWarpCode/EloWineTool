@@ -68,6 +68,7 @@ from .known_configs import (
     apply_preview,
     build_changes,
     describe_import,
+    describe_resolved,
     describe_known_config,
     import_known_config,
     read_known_config,
@@ -692,7 +693,7 @@ def cmd_known_configs(args: argparse.Namespace, ctx: Context) -> None:
         raise EWTError(f"Unknown known config {args.id!r}")
     if action == "info":
         entries = resolve_targets(config)
-        matches = [describe_lutris_config(entry) for entry in entries]
+        matches = [describe_resolved(entry, config) for entry in entries]
         preview = apply_preview(config, build_changes(config, entries))
         ctx.emit(
             {"config": config, "matches": matches, "preview": preview},
@@ -716,7 +717,7 @@ def cmd_known_configs(args: argparse.Namespace, ctx: Context) -> None:
 
     entries = resolve_targets(config)
     changes = build_changes(config, entries)
-    matches = [describe_lutris_config(entry) for entry in entries]
+    matches = [describe_resolved(entry, config) for entry in entries]
     preview = apply_preview(config, changes)
     if args.dry_run:
         ctx.emit(

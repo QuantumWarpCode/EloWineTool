@@ -3,7 +3,8 @@
 A known config describes *what* should be true, never where it lives. Importing
 one only stores inert metadata in EloWineTool's local state. Applying it later
 resolves local launcher configs, previews the diffs and writes them through the
-same backup/confirm bridge used by ``ewt lutris edit``.
+same backup/confirm bridge used by ``ewt lutris edit`` and the Steam config
+editors.
 """
 
 from __future__ import annotations
@@ -12,16 +13,25 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from . import lutris_config
+from . import lutris_config, steam_compat
 from .config_bridge import WriteReport, apply_changes, preview_changes
 from .store import Store
 from .utils import EWTError, now_iso, read_json
 
 FORMAT = "elowinetool-known-config"
 VERSION = 1
-SUPPORTED_LAUNCHERS = ("lutris",)
+SUPPORTED_LAUNCHERS = ("lutris", "steam")
 LUTRIS_SETTING_KEYS = ("wine_version", "dxvk", "vkd3d", "fsync", "esync", "env")
-MATCH_KEYS = ("names", "slugs", "runners")
+STEAM_SETTING_KEYS = ("compat_tool",)
+MATCH_KEYS_BY_LAUNCHER = {
+    "lutris": ("names", "slugs", "runners"),
+    "steam": ("names", "appids"),
+}
+SETTING_KEYS_BY_LAUNCHER = {
+    "lutris": LUTRIS_SETTING_KEYS,
+    "steam": STEAM_SETTING_KEYS,
+}
+MATCH_KEYS = tuple(sorted({key for keys in MATCH_KEYS_BY_LAUNCHER.values() for key in keys}))
 _SECRET_MARKERS = (
     "password", "secret", "api_key", "apikey", "credential",
     "authorization", "access_key", "private_key",
@@ -68,9 +78,12 @@ def read_known_config(path: Path) -> dict[str, Any]:
     match = data.get("match")
     if not isinstance(match, dict) or not match:
         raise EWTError("Known config field 'match' must be a non-empty object")
-    unknown_match = sorted(set(match) - set(MATCH_KEYS))
+    allowed_match = MATCH_KEYS_BY_LAUNCHER[launcher]
+    unknown_match = sorted(set(match) - set(allowed_match))
     if unknown_match:
-        raise EWTError(f"Unknown known config match keys: {', '.join(unknown_match)}")
+        raise EWTError(
+            f"Unsupported {launcher} known config match keys: {', '.join(unknown_match)}"
+        )
     for key, values in match.items():
         if not isinstance(values, list) or not values or not all(
             isinstance(value, str) and value.strip() for value in values
@@ -80,16 +93,20 @@ def read_known_config(path: Path) -> dict[str, Any]:
     settings = data.get("settings")
     if not isinstance(settings, dict) or not settings:
         raise EWTError("Known config field 'settings' must be a non-empty object")
-    allowed = LUTRIS_SETTING_KEYS if launcher == "lutris" else ()
+    allowed = SETTING_KEYS_BY_LAUNCHER[launcher]
     unknown_settings = sorted(set(settings) - set(allowed))
     if unknown_settings:
-        raise EWTError(f"Unsupported Lutris known config settings: {', '.join(unknown_settings)}")
+        raise EWTError(
+            f"Unsupported {launcher} known config settings: {', '.join(unknown_settings)}"
+        )
     for key, value in settings.items():
-        if key == "wine_version" and not isinstance(value, str):
-            raise EWTError("Known config setting wine_version must be a string")
-        if key in ("dxvk", "vkd3d", "fsync", "esync") and not isinstance(value, bool):
+        if key in ("wine_version", "compat_tool") and (
+            not isinstance(value, str) or not value.strip()
+        ):
+            raise EWTError(f"Known config setting {key} must be a non-empty string")
+        if launcher == "lutris" and key in ("dxvk", "vkd3d", "fsync", "esync") and not isinstance(value, bool):
             raise EWTError(f"Known config setting {key} must be a boolean")
-        if key == "env" and (
+        if launcher == "lutris" and key == "env" and (
             not isinstance(value, dict)
             or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
         ):
@@ -155,24 +172,33 @@ def import_known_config(
 
 def resolve_targets(
     config: dict[str, Any],
-    entries: Iterable[lutris_config.LutrisConfigEntry] | None = None,
-) -> list[lutris_config.LutrisConfigEntry]:
+    entries: Iterable[Any] | None = None,
+) -> list[Any]:
     """Resolve a known config's match rules against locally discovered configs."""
-    if config.get("launcher") != "lutris":
-        raise EWTError(f"Applying known configs for {config.get('launcher')!r} is not supported yet")
-    available = list(entries if entries is not None else lutris_config.list_configs())
+    launcher = config.get("launcher")
+    if launcher not in SUPPORTED_LAUNCHERS:
+        raise EWTError(f"Applying known configs for {launcher!r} is not supported")
+    if entries is not None:
+        available = list(entries)
+    elif launcher == "lutris":
+        available = list(lutris_config.list_configs())
+    else:
+        available = list(steam_compat.list_entries())
     match = config.get("match", {})
 
-    def fields(entry: lutris_config.LutrisConfigEntry, key: str) -> list[str]:
-        if key == "names":
-            return [entry.name]
-        if key == "slugs":
-            return [entry.slug]
-        if key == "runners":
-            return [entry.runner]
-        return []
+    def fields(entry: Any, key: str) -> list[str]:
+        if launcher == "steam":
+            return {
+                "names": [entry.name],
+                "appids": [entry.appid],
+            }.get(key, [])
+        return {
+            "names": [entry.name],
+            "slugs": [entry.slug],
+            "runners": [entry.runner],
+        }.get(key, [])
 
-    def matches(entry: lutris_config.LutrisConfigEntry, key: str, values: list[str]) -> bool:
+    def matches(entry: Any, key: str, values: list[str]) -> bool:
         allowed = {str(value).casefold() for value in values}
         return any(str(candidate).casefold() in allowed for candidate in fields(entry, key))
 
@@ -180,6 +206,13 @@ def resolve_targets(
         entry for entry in available
         if all(matches(entry, key, values) for key, values in match.items())
     ]
+
+
+def describe_resolved(entry: Any, config: dict[str, Any]) -> dict[str, Any]:
+    """Describe a locally resolved match in the shape used by CLI output."""
+    if config.get("launcher") == "steam":
+        return steam_compat.describe(entry)
+    return lutris_config.describe(entry)
 
 
 def lutris_values(config: dict[str, Any]) -> dict[str, Any]:
@@ -192,10 +225,14 @@ def lutris_values(config: dict[str, Any]) -> dict[str, Any]:
     return values
 
 
-def already_satisfied(
-    entry: lutris_config.LutrisConfigEntry, config: dict[str, Any]
-) -> bool:
+def already_satisfied(entry: Any, config: dict[str, Any]) -> bool:
     """Return true when a local config already has every requested setting."""
+    if config.get("launcher") == "steam":
+        desired = str(config.get("settings", {}).get("compat_tool", "")).strip()
+        return bool(desired) and (
+            str(entry.compat_tool) == desired
+            and str(entry.priority) == steam_compat.FORCED_PRIORITY
+        )
     current = lutris_config.describe(entry)
     for key, desired in config.get("settings", {}).items():
         if key == "env":
@@ -210,15 +247,18 @@ def already_satisfied(
 
 def build_changes(
     config: dict[str, Any],
-    entries: Iterable[lutris_config.LutrisConfigEntry] | None = None,
+    entries: Iterable[Any] | None = None,
 ) -> list[Any]:
     """Build FileChange objects only for locally matched configs needing edits."""
-    values = lutris_values(config)
-    return [
-        lutris_config.propose_change(entry, values)
-        for entry in resolve_targets(config, entries)
+    targets = [
+        entry for entry in resolve_targets(config, entries)
         if not already_satisfied(entry, config)
     ]
+    if config.get("launcher") == "steam":
+        tool = str(config["settings"]["compat_tool"])
+        return [steam_compat.propose_change(entry, tool) for entry in targets]
+    values = lutris_values(config)
+    return [lutris_config.propose_change(entry, values) for entry in targets]
 
 
 def apply_preview(config: dict[str, Any], changes: Iterable[Any]) -> str:
