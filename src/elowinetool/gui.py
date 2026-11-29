@@ -121,6 +121,225 @@ def planned_slot_note(key: str) -> str:
     return f"Planned ({slot['plan']}): {slot['title']}"
 
 
+# Short, user-facing help for options whose behavior is not obvious from the
+# label alone. These are advisory descriptions: they never change what a
+# control does.
+HELP: dict[str, str] = {
+    "installed_filter": (
+        "Hide metadata records for games that are not installed locally. "
+        "This checkbox is shared by Home and Games."
+    ),
+    "launch_selected": "Launch the selected game. Not-installed library records cannot be launched.",
+    "edit_selected": "Open the editor for the selected item. Hidden fields keep their stored values.",
+    "game_import": (
+        "Add game metadata to the Games tab. Imports never install, download, or "
+        "change files owned by Steam or other launchers."
+    ),
+    "steam_import": "Read installed Steam app manifests and add their games to the library.",
+    "steam_owned_import": (
+        "Read the full owned-game list from Steam with a browser-created Web API key. "
+        "Creates inert metadata records for games that are not installed."
+    ),
+    "scan_folder": "Find standalone Windows games in a folder you choose.",
+    "rom_import": "Add ROM files as RetroArch game metadata; ROMs are not downloaded.",
+    "apk_import": "Add Android APK metadata for Waydroid or Lepton handoff.",
+    "launcher_import": "Import individual games from detected launchers into the Games tab.",
+    "minecraft_import": "Detect installed Java and Bedrock Minecraft editions.",
+    "desktop_entry": (
+        "Create a local .desktop file that launches this game through EloWineTool. "
+        "Not available for games that are not installed."
+    ),
+    "runner": "Choose the installed runner used by this library record.",
+    "type": "Choose whether this entry targets a Windows EXE, RetroArch ROM, or Android APK.",
+    "file": "The existing local file for this game. Handoff records may not need a file.",
+    "args": "Extra arguments passed to the game, or forwarded through the selected handoff.",
+    "workdir": "Working directory used when launching a local executable.",
+    "core": "Explicit RetroArch core. (auto) lets the configured RetroArch runner choose.",
+    "prefix": "EloWineTool-managed Wine/Proton prefix associated with this game.",
+    "steam_appid": (
+        "Steam app ID used for Steam handoff, Protontricks, and matching imported "
+        "library records. Find it in the game's Steam store URL."
+    ),
+    "steam_handoff": (
+        "Launch the game through the Steam client by app ID. Runner and prefix fields "
+        "then describe metadata only; EloWineTool does not start the executable directly."
+    ),
+    "protontricks": (
+        "Use protontricks-launch with this game's Steam app ID. Requires a Proton "
+        "runner and cannot be combined with Steam handoff or a custom launch command."
+    ),
+    "protontricks_verbs": (
+        "Space-separated winetricks verbs. The Apply verbs action previews and runs "
+        "them through Protontricks; save the game first to keep them for later."
+    ),
+    "launch_command": (
+        "External launcher handoff, for example 'lutris rungameid 12'. "
+        "This replaces direct EloWineTool execution."
+    ),
+    "wrapper": (
+        "Override the global wrapper setting: use the global preference, always "
+        "enable this wrapper, or never enable it."
+    ),
+    "gamescope_args": (
+        "Arguments passed to Gamescope when it wraps this game. For Steam handoff, "
+        "put Gamescope in Steam's own Launch Options instead."
+    ),
+    "waydroid_package": "Android package ID used by the Waydroid handoff.",
+    "lepton_context": "Lepton container/context identifier used by the Android handoff.",
+    "umu_gameid": (
+        "Optional UMU game ID for Proton launches. Leave blank to let the runner "
+        "and Steam app ID choose the default."
+    ),
+    "env": (
+        "Environment variables, one KEY=value per line. Blank lines and comments "
+        "are ignored; values are passed to the launch environment."
+    ),
+    "cover": "Optional local image path or URL used for the Home cover grid.",
+    "source": "Import source recorded on this game. It is metadata, not a runner.",
+    "notes": "Free-form notes stored with the game record.",
+    "controller": (
+        "Advisory controller metadata only. Configure Steam Input or Gamescope in "
+        "their own tools; existing Gamescope wrappers and Steam Launch Options remain "
+        "the real handoff controls."
+    ),
+    "steam_id64": (
+        "Public 64-bit Steam account ID. It is suggested from local Steam login "
+        "data when available, or you can copy it from your Steam profile URL."
+    ),
+    "api_key": (
+        "Personal Steam Web API key. It is masked here, sent only to Steam as an "
+        "HTTPS header, and never saved or logged by EloWineTool."
+    ),
+    "launcher_scope": (
+        "This tab lists launcher apps and storefront clients. Import individual "
+        "games from a launcher into the Games tab."
+    ),
+    "launcher_import_one": "Import individual games from the selected launcher only.",
+    "refresh_launchers": "Rescan the system for launcher apps; no launcher files are changed.",
+    "runner_filters": "Filters apply only to the runner list on this tab.",
+    "refresh_discovery": "Rescan installed runners and refresh the bundled catalog list.",
+    "toggle_runner": "Enable or disable the selected runner for EloWineTool launches.",
+    "runner_details": "Show the selected runner's path, version, and capabilities.",
+    "check_available": (
+        "Read-only upstream availability check. It reports versions only; it never "
+        "downloads, installs, or removes anything."
+    ),
+    "prefix_scope": (
+        "Actions here use the prefix selected in the Prefixes sub-tab. Other sub-tabs "
+        "explain their own selections."
+    ),
+    "repair": "Run 'wineboot -u' in the selected prefix to refresh Wine/Proton internals.",
+    "run_exe": "Preview and run an EXE inside a managed prefix.",
+    "prefix_shortcut": (
+        "Create a desktop shortcut that runs an EXE through this prefix. "
+        "This is different from a game desktop entry."
+    ),
+    "program_shortcut": "Create a desktop shortcut for the selected program discovered in a prefix.",
+    "template_scope": (
+        "Save from prefix and Clone prefix use the prefix selected on the Prefixes "
+        "sub-tab. Apply to prefix also needs a template selected here."
+    ),
+    "template_verbs": (
+        "Attach a saved verb set or type extra verbs separated by spaces. Applying "
+        "a template records pending verbs but does not install them."
+    ),
+    "backup": (
+        "Backups are written only to a location you choose outside the repository. "
+        "Restores target EloWineTool-managed prefixes only."
+    ),
+    "dll_overrides": "Wine DLL overrides in native,builtin form, separated by commas.",
+    "renderer": "Graphics backend preference stored with the prefix configuration.",
+    "audio": "Audio backend preference stored with the prefix configuration.",
+    "sync": "Synchronization mode used by supported Wine/Proton builds.",
+    "dxvk": "Record that DXVK should be available for this prefix's Windows games.",
+    "vkd3d": "Record that VKD3D should be available for this prefix's DirectX 12 games.",
+    "virtual_desktop": (
+        "Wine virtual desktop size such as 1280x720, or blank to use the game's "
+        "own fullscreen behavior."
+    ),
+    "verb_browser": (
+        "Browse locally known winetricks verbs, select several, save a set, or apply "
+        "them with preview and confirmation."
+    ),
+    "quick_verbs": (
+        "Type space-separated winetricks verbs directly. A command preview and "
+        "confirmation are shown before anything is applied."
+    ),
+    "saved_verbs": (
+        "Saved sets load into the selection. Selected verbs plus anything typed "
+        "manually are applied."
+    ),
+    "download_column": "yes means winetricks may fetch files when this verb is applied.",
+    "profile_fields": (
+        "Performance presets reuse the same wrapper and environment fields as games. "
+        "Applying a preset shows a preview and creates a backup first."
+    ),
+    "profile_selection": (
+        "Apply to game and Apply to prefix use the current selection on the Games "
+        "or Prefixes tab. Apply globally changes default preferences."
+    ),
+    "config_refresh": "Rescan Lutris, launcher config views, and saved performance profiles.",
+    "fix_scope": (
+        "Fix recipes are curated local metadata. Review the recipe before applying "
+        "it; application shows a dry-run preview and asks for confirmation."
+    ),
+    "suggest_scope": "Suggestions use the current game or prefix selection and are advisory only.",
+    "review_fix": "Mark a recipe reviewed and enable it for application.",
+    "settings_scope": (
+        "Global preferences live here. Game import actions now live on the Games tab."
+    ),
+    "folders": "Directory used by EloWineTool. Type an existing path, then save settings.",
+    "gamescope_default": (
+        "Enable Gamescope by default for new games where the wrapper is relevant. "
+        "Per-game wrapper overrides win this setting."
+    ),
+    "umu": (
+        "Use UMU to launch compatible Proton games. Per-game UMU IDs and runner "
+        "support still apply."
+    ),
+    "update": (
+        "Check GitHub, then download and reinstall EloWineTool after confirmation. "
+        "Restart the app when it finishes."
+    ),
+    "steam_options": (
+        "Edit or sync Steam Launch Options for library games. Steam must be fully "
+        "exited because it can overwrite changes when it closes."
+    ),
+    "portability": (
+        "Export or import a portable config profile. Writes show a preview and "
+        "choose their own destination outside the repository."
+    ),
+}
+
+GAME_FIELD_HELP: dict[str, str] = {
+    "name": "Display name stored in the library. It does not change the game's own files.",
+    "kind": HELP["type"],
+    "path": HELP["file"],
+    "runner_id": HELP["runner"],
+    "args": HELP["args"],
+    "workdir": HELP["workdir"],
+    "core_id": HELP["core"],
+    "prefix_id": HELP["prefix"],
+    "steam_appid": HELP["steam_appid"],
+    "launch_via_steam": HELP["steam_handoff"],
+    "protontricks": HELP["protontricks"],
+    "protontricks_verbs": HELP["protontricks_verbs"],
+    "launch_command": HELP["launch_command"],
+    "wrapper_gamemode": HELP["wrapper"],
+    "wrapper_gamescope": HELP["wrapper"],
+    "wrapper_mangohud": HELP["wrapper"],
+    "gamescope_args": HELP["gamescope_args"],
+    "waydroid_package": HELP["waydroid_package"],
+    "lepton_context": HELP["lepton_context"],
+    "umu_gameid": HELP["umu_gameid"],
+    "env": HELP["env"],
+    "cover": HELP["cover"],
+    "source": HELP["source"],
+    "notes": HELP["notes"],
+    "controller": HELP["controller"],
+}
+
+
 def game_row(game: dict[str, Any], runner: Runner | None) -> list[str]:
     """Build a games-list row whose first column is the stable game ID."""
     target = game.get("exe") or game.get("rom") or game.get("apk") or "-"
@@ -324,10 +543,48 @@ class App:
         start, end = buffer.get_bounds()
         return buffer.get_text(start, end, True)
 
-    def button(self, label: str, callback: Callable[[Any], None]) -> Any:
+    def button(
+        self, label: str, callback: Callable[[Any], None], tooltip: str | None = None,
+    ) -> Any:
         widget = self.Gtk.Button(label=label)
         widget.connect("clicked", callback)
+        if tooltip:
+            widget.set_tooltip_text(tooltip)
         return widget
+
+    @staticmethod
+    def hint(text: str) -> Any:
+        """A wrapped, left-aligned descriptor for non-obvious controls."""
+        from gi.repository import Gtk
+
+        label = Gtk.Label(label=text, xalign=0.0)
+        label.set_line_wrap(True)
+        return label
+
+    @staticmethod
+    def help(widget: Any, key: str) -> Any:
+        """Attach a shared help string to a widget and return it."""
+        widget.set_tooltip_text(HELP[key])
+        return widget
+
+    def menu_button(
+        self, label: str, items: list[tuple[str, Callable[[Any], None], str]],
+        tooltip: str | None = None,
+    ) -> Any:
+        """A toolbar button that groups related actions without crowding the bar."""
+        Gtk = self.Gtk
+        button = Gtk.MenuButton(label=label)
+        if tooltip:
+            button.set_tooltip_text(tooltip)
+        menu = Gtk.Menu()
+        for item_label, callback, tooltip in items:
+            item = Gtk.MenuItem(label=item_label)
+            item.set_tooltip_text(tooltip)
+            item.connect("activate", callback)
+            menu.append(item)
+        menu.show_all()
+        button.set_popup(menu)
+        return button
 
     def planned_button(self, label: str, slot: str) -> Any:
         """An inert button marking where a planned feature's action will go."""
@@ -429,15 +686,26 @@ class App:
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_border_width(8)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        toolbar.pack_start(
+            self.button("Launch selected", self.on_launch_home, HELP["launch_selected"]),
+            False, False, 0,
+        )
+        toolbar.pack_start(
+            self.button("Edit selected", self.on_edit_home, HELP["edit_selected"]),
+            False, False, 0,
+        )
+        box.pack_start(toolbar, False, False, 0)
         box.pack_start(
-            Gtk.Label(
-                label="Double-click a cover to launch; right-click for Launch or Edit",
-                xalign=0.0,
+            self.hint(
+                "Double-click a cover to launch, or right-click it for Launch / Edit. "
+                "Use the toolbar for the currently selected cover."
             ),
             False, False, 0,
         )
         self.home_installed_filter = Gtk.CheckButton(label="Show only installed")
         self.home_installed_filter.set_active(True)
+        self.home_installed_filter.set_tooltip_text(HELP["installed_filter"])
         self.home_installed_filter.connect("toggled", self.on_game_installed_filter_changed)
         box.pack_start(self.home_installed_filter, False, False, 0)
         box.pack_start(scrolled, True, True, 0)
@@ -513,6 +781,16 @@ class App:
         self.home_context_menu = menu
         return True
 
+    def on_launch_home(self, _widget: Any = None) -> None:
+        row = self.selected(self.home_view)
+        if row:
+            self.launch_game_id(str(row[0]))
+
+    def on_edit_home(self, _widget: Any = None) -> None:
+        row = self.selected(self.home_view)
+        if row:
+            self.edit_game_id(str(row[0]))
+
     # -- Games ---------------------------------------------------------
     def _build_games_tab(self) -> None:
         Gtk = self.Gtk
@@ -531,18 +809,50 @@ class App:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_border_width(8)
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, callback in (
-            ("Add", self.on_add_game), ("Edit", self.on_edit_game), ("Launch", self.on_launch_game),
-            ("Steam owned", self.on_import_steam_owned),
-            ("Desktop entry", self.on_desktop_entry), ("Remove", self.on_remove_game),
-        ):
-            toolbar.pack_start(self.button(label, callback), False, False, 0)
+        toolbar.pack_start(
+            self.button("Add", self.on_add_game, "Add a game record manually"),
+            False, False, 0,
+        )
+        toolbar.pack_start(
+            self.button("Edit selected", self.on_edit_game, HELP["edit_selected"]),
+            False, False, 0,
+        )
+        toolbar.pack_start(
+            self.button("Launch selected", self.on_launch_game, HELP["launch_selected"]),
+            False, False, 0,
+        )
+        toolbar.pack_start(self.menu_button("Import games", [
+            ("Import installed Steam games", self.on_import_steam, HELP["steam_import"]),
+            ("Import owned Steam games...", self.on_import_steam_owned, HELP["steam_owned_import"]),
+            ("Scan folder...", self.on_scan_folder, HELP["scan_folder"]),
+            ("Import ROMs...", self.on_import_roms, HELP["rom_import"]),
+            ("Import APKs...", self.on_import_apks, HELP["apk_import"]),
+            ("Import launcher games", self.on_import_launchers, HELP["launcher_import"]),
+            ("Import Minecraft", self.on_import_minecraft, HELP["minecraft_import"]),
+        ], HELP["game_import"]), False, False, 0)
+        toolbar.pack_start(
+            self.button("Create desktop entry", self.on_desktop_entry, HELP["desktop_entry"]),
+            False, False, 0,
+        )
+        toolbar.pack_start(
+            self.button("Remove selected", self.on_remove_game, "Remove the selected game record"),
+            False, False, 0,
+        )
         box.pack_start(toolbar, False, False, 0)
+        box.pack_start(
+            self.hint(
+                "Imports add metadata only and never install or download games. "
+                "The Status column marks owned Steam games that are not installed locally."
+            ),
+            False, False, 0,
+        )
         self.games_installed_filter = Gtk.CheckButton(label="Show only installed")
         self.games_installed_filter.set_active(True)
+        self.games_installed_filter.set_tooltip_text(HELP["installed_filter"])
         self.games_installed_filter.connect("toggled", self.on_game_installed_filter_changed)
         box.pack_start(self.games_installed_filter, False, False, 0)
         box.pack_start(scrolled, True, True, 0)
+        self.games_tab = box
         self.notebook.append_page(box, Gtk.Label(label="Games"))
 
     def refresh_games(self) -> None:
@@ -569,6 +879,12 @@ class App:
         self.refresh_home()
         self.refresh_games()
 
+    def open_games_tab(self, _widget: Any = None) -> None:
+        """Jump to the Games tab, where all library imports now live."""
+        page = self.notebook.page_num(self.games_tab)
+        if page >= 0:
+            self.notebook.set_current_page(page)
+
     def _game_dialog(self, game: dict[str, Any] | None = None) -> Any:
         Gtk = self.Gtk
         config = game_config_values(game)
@@ -583,6 +899,10 @@ class App:
 
         def labeled(target: Any, key: str, label: str, widget: Any, start: int) -> int:
             label_widget = Gtk.Label(label=label, xalign=1.0)
+            help_text = GAME_FIELD_HELP.get(key)
+            if help_text:
+                label_widget.set_tooltip_text(help_text)
+                widget.set_tooltip_text(help_text)
             target.attach(label_widget, 0, start, 1, 1)
             target.attach(widget, 1, start, 1, 1)
             rows[key] = (label_widget, widget)
@@ -631,14 +951,6 @@ class App:
         )
         row = labeled(grid, "core_id", "RetroArch core", core, row)
 
-        wrapper_options = [
-            ("default", "Use global setting"),
-            ("on", "Always on"),
-            ("off", "Never"),
-        ]
-        gamescope = self.choice_combo(wrapper_options, config["wrapper_gamescope"])
-        row = labeled(grid, "wrapper_gamescope", "Gamescope", gamescope, row)
-
         advanced = Gtk.Expander(label="More per-game settings")
         config_grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
         scrolled = Gtk.ScrolledWindow()
@@ -646,9 +958,23 @@ class App:
         scrolled.set_min_content_width(520)
         scrolled.set_min_content_height(260)
         scrolled.add(config_grid)
-        advanced.add(scrolled)
+        advanced_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        advanced_box.pack_start(
+            self.hint(
+                "Only fields relevant to the selected runner and handoff are shown. "
+                "Hidden fields keep their stored values."
+            ),
+            False, False, 0,
+        )
+        advanced_box.pack_start(scrolled, True, True, 0)
+        advanced.add(advanced_box)
         dialog.get_content_area().pack_start(advanced, True, True, 0)
         config_row = 0
+        wrapper_options = [
+            ("default", "Use global setting"),
+            ("on", "Always on"),
+            ("off", "Never"),
+        ]
 
         prefix_options = [("", "(none)")] + [
             (item["id"], item["name"]) for item in self.ctx.store.prefixes().values()
@@ -667,9 +993,7 @@ class App:
         configuration_row("launch_via_steam", "Steam handoff", via_steam)
         protontricks = Gtk.CheckButton(label="Launch with Protontricks")
         protontricks.set_active(config["protontricks"])
-        protontricks.set_tooltip_text(
-            "Use protontricks-launch with this game's Steam app ID (Proton games only)"
-        )
+        protontricks.set_tooltip_text(HELP["protontricks"])
         configuration_row("protontricks", "Protontricks", protontricks)
         protontricks_verbs = Gtk.Entry()
         protontricks_verbs.set_placeholder_text("d3dx9 vcrun2022")
@@ -679,6 +1003,7 @@ class App:
             lambda *_: self._apply_protontricks_verbs_from_editor(
                 preview_game(), protontricks_verbs.get_text(),
             ),
+            HELP["protontricks_verbs"],
         )
         verbs_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         verbs_box.pack_start(protontricks_verbs, True, True, 0)
@@ -691,6 +1016,8 @@ class App:
         configuration_row("wrapper_gamemode", "GameMode", gamemode)
         mangohud = self.choice_combo(wrapper_options, config["wrapper_mangohud"])
         configuration_row("wrapper_mangohud", "MangoHud", mangohud)
+        gamescope = self.choice_combo(wrapper_options, config["wrapper_gamescope"])
+        configuration_row("wrapper_gamescope", "Gamescope", gamescope)
         gamescope_args = Gtk.Entry(text=config["gamescope_args"])
         configuration_row("gamescope_args", "Gamescope args", gamescope_args)
 
@@ -728,12 +1055,8 @@ class App:
         controller_box.pack_start(controller_profile, False, False, 0)
         controller_box.pack_start(controller_backend, False, False, 0)
         controller_box.pack_start(controller_notes, False, False, 0)
-        controller_box.set_tooltip_text(
-            "Advisory metadata only. Configure Steam Input or Gamescope in their "
-            "own tools; existing Gamescope wrappers and Steam Launch Options "
-            "remain the actual handoff controls."
-        )
-        configuration_row("controller", "Controller\nprofile", controller_box)
+        controller_box.set_tooltip_text(HELP["controller"])
+        configuration_row("controller", "Controller profile", controller_box)
 
         def current_runner_type() -> str | None:
             runner_id = runner.get_active_id()
@@ -998,17 +1321,22 @@ class App:
             ),
             wrap=True,
         )
+        note.set_line_wrap(True)
         grid.attach(note, 0, 0, 2, 1)
-        grid.attach(Gtk.Label(label="SteamID64", xalign=1.0), 0, 1, 1, 1)
+        grid.attach(self.hint(HELP["steam_id64"]), 0, 1, 2, 1)
+        grid.attach(Gtk.Label(label="SteamID64", xalign=1.0), 0, 2, 1, 1)
         steam_entry = Gtk.Entry(text=detect_steam_id() or "")
-        grid.attach(steam_entry, 1, 1, 1, 1)
-        grid.attach(Gtk.Label(label="Web API key", xalign=1.0), 0, 2, 1, 1)
+        steam_entry.set_tooltip_text(HELP["steam_id64"])
+        grid.attach(steam_entry, 1, 2, 1, 1)
+        grid.attach(self.hint(HELP["api_key"]), 0, 3, 2, 1)
+        grid.attach(Gtk.Label(label="Web API key", xalign=1.0), 0, 4, 1, 1)
         key_entry = Gtk.Entry()
         key_entry.set_visibility(False)
-        grid.attach(key_entry, 1, 2, 1, 1)
+        key_entry.set_tooltip_text(HELP["api_key"])
+        grid.attach(key_entry, 1, 4, 1, 1)
         grid.attach(
             Gtk.LinkButton(uri=API_KEY_URL, label="Open Steam Web API key page"),
-            0, 3, 2, 1,
+            0, 5, 2, 1,
         )
         dialog.show_all()
         result = dialog.run()
@@ -1130,12 +1458,15 @@ class App:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_border_width(8)
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, callback in (
-            ("Refresh", self.on_refresh_launchers), ("Launch", self.on_launch_launcher),
-            ("Details", self.on_launcher_info), ("Import games", self.on_import_launcher_games),
+        for label, callback, tooltip in (
+            ("Refresh launchers", self.on_refresh_launchers, HELP["refresh_launchers"]),
+            ("Launch launcher", self.on_launch_launcher, "Launch the selected launcher app when it is launchable"),
+            ("Launcher details", self.on_launcher_info, "Show details for the selected launcher app"),
+            ("Import games from launcher", self.on_import_launcher_games, HELP["launcher_import_one"]),
         ):
-            toolbar.pack_start(self.button(label, callback), False, False, 0)
+            toolbar.pack_start(self.button(label, callback, tooltip), False, False, 0)
         box.pack_start(toolbar, False, False, 0)
+        box.pack_start(self.hint(HELP["launcher_scope"]), False, False, 0)
         box.pack_start(scrolled, True, True, 0)
         self.notebook.append_page(box, Gtk.Label(label="Launchers"))
 
@@ -1226,16 +1557,22 @@ class App:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_border_width(8)
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        toolbar.pack_start(self.button("Refresh discovery", self.on_refresh_runners), False, False, 0)
-        toolbar.pack_start(self.button("Enable / disable", self.on_toggle_runner), False, False, 0)
-        toolbar.pack_start(self.button("Details", self.on_runner_info), False, False, 0)
-        toolbar.pack_start(self.button("Check available", self.on_check_runner_availability), False, False, 0)
+        for label, callback, tooltip in (
+            ("Refresh discovery", self.on_refresh_runners, HELP["refresh_discovery"]),
+            ("Enable / disable", self.on_toggle_runner, HELP["toggle_runner"]),
+            ("Runner details", self.on_runner_info, HELP["runner_details"]),
+            ("Check available", self.on_check_runner_availability, HELP["check_available"]),
+        ):
+            toolbar.pack_start(self.button(label, callback, tooltip), False, False, 0)
+        box.pack_start(toolbar, False, False, 0)
+        filters = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         self.runners_installed_filter = Gtk.CheckButton(label="Show only installed")
         self.runners_recommended_filter = Gtk.CheckButton(label="Show only recommended")
         for checkbox in (self.runners_installed_filter, self.runners_recommended_filter):
+            checkbox.set_tooltip_text(HELP["runner_filters"])
             checkbox.connect("toggled", self.on_runner_filter_changed)
-            toolbar.pack_start(checkbox, False, False, 0)
-        box.pack_start(toolbar, False, False, 0)
+            filters.pack_start(checkbox, False, False, 0)
+        box.pack_start(filters, False, False, 0)
         box.pack_start(scrolled, True, True, 0)
         self.notebook.append_page(box, Gtk.Label(label="Runners"))
 
@@ -1327,19 +1664,21 @@ class App:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         page.set_border_width(8)
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, callback in (
-            ("Create", self.on_create_prefix), ("Delete", self.on_delete_prefix),
-            ("Configure", self.on_prefix_config),
-            ("winecfg", self.on_prefix_tool("winecfg")),
-            ("regedit", self.on_prefix_tool("regedit")),
-            ("Verb browser", self.on_prefix_verb_browser),
-            ("winetricks", self.on_prefix_winetricks),
-            ("Repair", self.on_prefix_tool("repair")),
+        for label, callback, tooltip in (
+            ("Create", self.on_create_prefix, "Create a new EloWineTool-managed prefix record"),
+            ("Delete", self.on_delete_prefix, "Delete the selected prefix record and its files"),
+            ("Configure", self.on_prefix_config, "Edit stored Wine/Proton configuration fields"),
+            ("winecfg", self.on_prefix_tool("winecfg"), "Run Wine's graphical configuration tool"),
+            ("regedit", self.on_prefix_tool("regedit"), "Run Wine's registry editor"),
+            ("Verb browser", self.on_prefix_verb_browser, HELP["verb_browser"]),
+            ("Enter verbs", self.on_prefix_winetricks, HELP["quick_verbs"]),
+            ("Repair (wineboot -u)", self.on_prefix_tool("repair"), HELP["repair"]),
+            ("Run EXE", self.on_prefix_run_exe, HELP["run_exe"]),
+            ("Create prefix shortcut", self.on_prefix_shortcut, HELP["prefix_shortcut"]),
         ):
-            toolbar.pack_start(self.button(label, callback), False, False, 0)
-        toolbar.pack_start(self.button("Run EXE", self.on_prefix_run_exe), False, False, 0)
-        toolbar.pack_start(self.button("Shortcut", self.on_prefix_shortcut), False, False, 0)
+            toolbar.pack_start(self.button(label, callback, tooltip), False, False, 0)
         page.pack_start(toolbar, False, False, 0)
+        page.pack_start(self.hint(HELP["prefix_scope"]), False, False, 0)
         page.pack_start(scrolled, True, True, 0)
 
         # The prefix roadmap now has live tools for programs, drives and
@@ -1373,21 +1712,21 @@ class App:
         heading.set_use_markup(True)
         box.pack_start(heading, False, False, 0)
         box.pack_start(
-            Gtk.Label(
-                label="Templates store EloWineTool-managed prefix settings. "
-                "Lutris/Steam-owned prefixes are never cloned or modified.",
-                xalign=0.0,
+            self.hint(
+                "Templates store EloWineTool-managed prefix settings. "
+                "Lutris/Steam-owned prefixes are never cloned or modified. "
+                + HELP["template_scope"]
             ),
             False, False, 0,
         )
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, callback in (
-            ("Save from prefix", self.on_template_save),
-            ("Apply to prefix", self.on_template_apply),
-            ("Clone prefix", self.on_template_clone),
-            ("Delete template", self.on_template_delete),
+        for label, callback, tooltip in (
+            ("Save from prefix", self.on_template_save, "Save settings from the selected prefix"),
+            ("Apply to prefix", self.on_template_apply, "Apply the selected template to the selected prefix"),
+            ("Clone prefix", self.on_template_clone, "Create a new metadata-only copy of the selected prefix"),
+            ("Delete template", self.on_template_delete, "Delete the selected template record"),
         ):
-            toolbar.pack_start(self.button(label, callback), False, False, 0)
+            toolbar.pack_start(self.button(label, callback, tooltip), False, False, 0)
         box.pack_start(toolbar, False, False, 0)
 
         self.template_store, template_view = self.make_tree(
@@ -1401,15 +1740,16 @@ class App:
         box.pack_start(scrolled, True, True, 0)
 
         box.pack_start(
-            Gtk.Label(
-                label="Saved verb sets (attach one when saving a template)",
-                xalign=0.0,
+            self.hint(
+                "Saved verb sets can be attached to templates or loaded in the "
+                "verb browser. Selecting one here does not apply verbs."
             ),
             False, False, 0,
         )
         self.template_seed_store, seed_view = self.make_tree(
             ["Saved verb set", "Verbs"], [str, str],
         )
+        seed_view.set_tooltip_text(HELP["saved_verbs"])
         seed_scrolled = Gtk.ScrolledWindow()
         seed_scrolled.add(seed_view)
         seed_scrolled.set_min_content_height(80)
@@ -1499,9 +1839,12 @@ class App:
             (set_id, item["name"]) for set_id, item in self.ctx.store.verb_sets().items()
         ]
         verb_set = self.choice_combo(saved)
+        verb_set.set_tooltip_text(HELP["template_verbs"])
         verbs = Gtk.Entry()
         verbs.set_placeholder_text("Extra verbs (space separated)")
+        verbs.set_tooltip_text(HELP["template_verbs"])
         notes = Gtk.Entry()
+        notes.set_tooltip_text(HELP["notes"])
         for index, (label, widget) in enumerate((
             ("Name", name), ("Verb set", verb_set), ("Extra verbs", verbs), ("Notes", notes),
         )):
@@ -1643,12 +1986,12 @@ class App:
         self.programs_status = Gtk.Label(label="Select a prefix, then scan", xalign=0.0)
         box.pack_start(self.programs_status, False, False, 0)
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, handler in (
-            ("Scan programs", self.on_prefix_programs_scan),
-            ("Add as game", self.on_prefix_program_add),
-            ("Create shortcut", self.on_prefix_program_shortcut),
+        for label, handler, tooltip in (
+            ("Scan programs", self.on_prefix_programs_scan, "Scan the selected prefix for installed Windows programs"),
+            ("Add as game", self.on_prefix_program_add, "Add the selected program to the Games library"),
+            ("Create program shortcut", self.on_prefix_program_shortcut, HELP["program_shortcut"]),
         ):
-            toolbar.pack_start(self.button(label, handler), False, False, 0)
+            toolbar.pack_start(self.button(label, handler, tooltip), False, False, 0)
         box.pack_start(toolbar, False, False, 0)
         self.program_store, view = self.make_tree(
             ["ID", "Name", "Version", "Source", "Location"], [str] * 5,
@@ -1763,12 +2106,12 @@ class App:
         self.drives_status = Gtk.Label(label="Select a prefix, then refresh", xalign=0.0)
         box.pack_start(self.drives_status, False, False, 0)
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, handler in (
-            ("Refresh", self.on_prefix_drives_refresh),
-            ("Add drive", self.on_prefix_drive_add),
-            ("Remove drive", self.on_prefix_drive_remove),
+        for label, handler, tooltip in (
+            ("Refresh drives", self.on_prefix_drives_refresh, "Reread dosdevices mappings for the selected prefix"),
+            ("Add drive", self.on_prefix_drive_add, "Map a drive letter to a directory; C: is reserved"),
+            ("Remove drive", self.on_prefix_drive_remove, "Remove the selected drive mapping"),
         ):
-            toolbar.pack_start(self.button(label, handler), False, False, 0)
+            toolbar.pack_start(self.button(label, handler, tooltip), False, False, 0)
         box.pack_start(toolbar, False, False, 0)
         self.drive_store, view = self.make_tree(
             ["Drive", "Target", "Status", "Resolved"], [str] * 4,
@@ -1855,23 +2198,16 @@ class App:
         heading = Gtk.Label(label="<b>Prefix backup and restore</b>", xalign=0.0)
         heading.set_use_markup(True)
         box.pack_start(heading, False, False, 0)
-        box.pack_start(
-            Gtk.Label(
-                label="Backups go to a location you choose outside the repository. "
-                "Restores only target EloWineTool-managed prefixes.",
-                xalign=0.0,
-            ),
-            False, False, 0,
-        )
+        box.pack_start(self.hint(HELP["backup"]), False, False, 0)
         self.backup_status = Gtk.Label(label="Select a prefix for export, or an archive for restore", xalign=0.0)
         box.pack_start(self.backup_status, False, False, 0)
-        toolbar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        for label, handler in (
-            ("Export metadata", self.on_prefix_backup_metadata),
-            ("Export with files", self.on_prefix_backup_files),
-            ("Restore archive", self.on_prefix_restore),
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, handler, tooltip in (
+            ("Export metadata", self.on_prefix_backup_metadata, "Save prefix settings without prefix files"),
+            ("Export with files", self.on_prefix_backup_files, "Save prefix settings and prefix files"),
+            ("Restore archive", self.on_prefix_restore, "Restore a backup into a managed prefix"),
         ):
-            toolbar.pack_start(self.button(label, handler), False, False, 0)
+            toolbar.pack_start(self.button(label, handler, tooltip), False, False, 0)
         box.pack_start(toolbar, False, False, 0)
         return box
 
@@ -1937,14 +2273,24 @@ class App:
         file_button = Gtk.FileChooserButton(
             title="Select executable", action=Gtk.FileChooserAction.OPEN,
         )
+        file_button.set_tooltip_text("Executable inside or reachable from the selected prefix")
         args = Gtk.Entry()
         args.set_placeholder_text("Arguments (optional)")
+        args.set_tooltip_text("Arguments passed to the executable when it runs")
         runner = self.choice_combo(self.runner_options(PREFIX_TYPES))
-        rows = [("Executable", file_button), ("Arguments", args), ("Runner", runner)]
+        runner.set_tooltip_text(HELP["runner"])
+        rows = [
+            ("Executable", file_button, "Executable inside or reachable from the selected prefix"),
+            ("Arguments", args, "Arguments passed to the executable when it runs"),
+            ("Runner", runner, HELP["runner"]),
+        ]
         if shortcut:
-            rows.insert(0, ("Name", name))
-        for index, (label, widget) in enumerate(rows):
-            grid.attach(Gtk.Label(label=label, xalign=1.0), 0, index, 1, 1)
+            rows.insert(0, ("Name", name, "Name shown in the desktop menu"))
+        for index, (label, widget, tooltip) in enumerate(rows):
+            label_widget = Gtk.Label(label=label, xalign=1.0)
+            label_widget.set_tooltip_text(tooltip)
+            widget.set_tooltip_text(tooltip)
+            grid.attach(label_widget, 0, index, 1, 1)
             grid.attach(widget, 1, index, 1, 1)
         dialog.show_all()
         result = dialog.run()
@@ -2010,11 +2356,21 @@ class App:
         grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
         dialog.get_content_area().add(grid)
         name = Gtk.Entry()
+        name.set_tooltip_text("Name shown for this prefix in EloWineTool")
         arch = self.choice_combo([("win64", "win64"), ("win32", "win32")], "win64")
+        arch.set_tooltip_text("Prefix architecture; choose the one expected by the game")
         runner = self.choice_combo(self.runner_options(PREFIX_TYPES))
-        grid.attach(Gtk.Label(label="Name", xalign=1.0), 0, 0, 1, 1); grid.attach(name, 1, 0, 1, 1)
-        grid.attach(Gtk.Label(label="Architecture", xalign=1.0), 0, 1, 1, 1); grid.attach(arch, 1, 1, 1, 1)
-        grid.attach(Gtk.Label(label="Runner", xalign=1.0), 0, 2, 1, 1); grid.attach(runner, 1, 2, 1, 1)
+        runner.set_tooltip_text(HELP["runner"])
+        for index, (label, widget, tooltip) in enumerate((
+            ("Name", name, "Name shown for this prefix in EloWineTool"),
+            ("Architecture", arch, "Prefix architecture; choose the one expected by the game"),
+            ("Runner", runner, HELP["runner"]),
+        )):
+            label_widget = Gtk.Label(label=label, xalign=1.0)
+            label_widget.set_tooltip_text(tooltip)
+            widget.set_tooltip_text(tooltip)
+            grid.attach(label_widget, 0, index, 1, 1)
+            grid.attach(widget, 1, index, 1, 1)
         dialog.show_all()
         result = dialog.run()
         values = (name.get_text().strip(), arch.get_active_id(), runner.get_active_id())
@@ -2077,11 +2433,23 @@ class App:
             Gtk.STOCK_OK, Gtk.ResponseType.OK,
         )
         grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
-        dialog.get_content_area().add(grid)
+        content = dialog.get_content_area()
+        content.pack_start(
+            self.hint(
+                "These fields update EloWineTool's prefix metadata and environment. "
+                "Use winecfg or the verb tools for direct prefix changes."
+            ),
+            False, False, 0,
+        )
+        content.add(grid)
 
         windows = Gtk.Entry(text=values["windows_version"])
         windows.set_placeholder_text("win10, win81, win8, win7 or blank")
+        windows.set_tooltip_text(
+            "Windows version reported to games, or blank to keep Wine's default"
+        )
         dll_overrides = Gtk.Entry(text=values["dll_overrides"])
+        dll_overrides.set_tooltip_text(HELP["dll_overrides"])
         renderer = self.choice_combo(
             [(item, item) for item in PREFIX_CONFIG_CHOICES["renderer"]], values["renderer"],
         )
@@ -2091,26 +2459,46 @@ class App:
         fsync = self.choice_combo(
             [(item, item) for item in PREFIX_CONFIG_CHOICES["fsync"]], values["fsync"],
         )
+        for widget, help_key in (
+            (renderer, "renderer"), (audio, "audio"), (fsync, "sync"),
+        ):
+            widget.set_tooltip_text(HELP[help_key])
         dxvk = Gtk.CheckButton(label="DXVK")
         dxvk.set_active(bool(values["dxvk"]))
+        dxvk.set_tooltip_text(HELP["dxvk"])
         vkd3d = Gtk.CheckButton(label="VKD3D")
         vkd3d.set_active(bool(values["vkd3d"]))
+        vkd3d.set_tooltip_text(HELP["vkd3d"])
+        enhancements = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        enhancements.pack_start(dxvk, False, False, 0)
+        enhancements.pack_start(vkd3d, False, False, 0)
         virtual_desktop = Gtk.Entry(text=values["virtual_desktop"])
+        virtual_desktop.set_tooltip_text(HELP["virtual_desktop"])
         env_view = Gtk.TextView()
         env_view.get_buffer().set_text(values["env"])
+        env_view.set_tooltip_text(HELP["env"])
         env_scrolled = Gtk.ScrolledWindow()
         env_scrolled.add(env_view)
         env_scrolled.set_min_content_height(100)
         notes = Gtk.Entry(text=values["notes"])
+        notes.set_tooltip_text(HELP["notes"])
 
         rows = [
-            ("Windows version", windows), ("DLL overrides", dll_overrides),
-            ("Renderer", renderer), ("Audio", audio), ("Sync", fsync),
-            ("", dxvk), ("", vkd3d), ("Virtual desktop", virtual_desktop),
-            ("Environment", env_scrolled), ("Notes", notes),
+            ("Windows version", windows, "Windows version reported to games"),
+            ("DLL overrides", dll_overrides, HELP["dll_overrides"]),
+            ("Renderer", renderer, HELP["renderer"]),
+            ("Audio", audio, HELP["audio"]),
+            ("Sync", fsync, HELP["sync"]),
+            ("Rendering", enhancements, "Optional DirectX translation layers"),
+            ("Virtual desktop", virtual_desktop, HELP["virtual_desktop"]),
+            ("Environment", env_scrolled, HELP["env"]),
+            ("Notes", notes, HELP["notes"]),
         ]
-        for index, (label, widget) in enumerate(rows):
-            grid.attach(Gtk.Label(label=label, xalign=1.0), 0, index, 1, 1)
+        for index, (label, widget, tooltip) in enumerate(rows):
+            label_widget = Gtk.Label(label=label, xalign=1.0)
+            label_widget.set_tooltip_text(tooltip)
+            widget.set_tooltip_text(tooltip)
+            grid.attach(label_widget, 0, index, 1, 1)
             grid.attach(widget, 1, index, 1, 1)
         dialog.show_all()
         result = dialog.run()
@@ -2159,10 +2547,11 @@ class App:
         dialog.add_buttons(
             Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
             "Save set", Gtk.ResponseType.APPLY,
-            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+            "Apply verbs", Gtk.ResponseType.OK,
         )
         search = Gtk.Entry()
         search.set_placeholder_text("Search verbs")
+        search.set_tooltip_text("Filter verb ID, category, and description")
         store = Gtk.ListStore(str, str, str, str)
         for verb in verbs:
             store.append([
@@ -2183,6 +2572,7 @@ class App:
         for index, title in enumerate(("Verb", "Category", "Description", "Download")):
             view.append_column(Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=index))
         view.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        view.set_tooltip_text("Select one or more verbs. " + HELP["download_column"])
         scrolled = Gtk.ScrolledWindow()
         scrolled.add(view)
         scrolled.set_min_content_height(320)
@@ -2193,13 +2583,16 @@ class App:
             for set_id, item in self.ctx.store.verb_sets().items()
         )
         saved = self.choice_combo(saved_options, "")
+        saved.set_tooltip_text(HELP["saved_verbs"])
         manual = Gtk.Entry()
         manual.set_placeholder_text("Or type verbs, separated by spaces")
+        manual.set_tooltip_text("Space-separated verb IDs added to the selected rows")
 
         content = dialog.get_content_area()
+        content.pack_start(self.hint(HELP["verb_browser"]), False, False, 0)
         content.add(search)
         content.add(saved)
-        content.add(Gtk.Label(label="Saved sets load into the selection; selected verbs plus this field are applied.", xalign=0.0))
+        content.add(self.hint(HELP["saved_verbs"]))
         content.add(manual)
         content.add(scrolled)
 
@@ -2273,13 +2666,16 @@ class App:
         if not prefix:
             return
         Gtk = self.Gtk
-        dialog = Gtk.Dialog(title="winetricks verbs", transient_for=self.window, modal=True)
+        dialog = Gtk.Dialog(title="Enter winetricks verbs", transient_for=self.window, modal=True)
         dialog.add_buttons(
             Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
-            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+            "Review & apply verbs", Gtk.ResponseType.OK,
         )
         entry = Gtk.Entry()
+        entry.set_placeholder_text("d3dx9 vcrun2022")
+        entry.set_tooltip_text("Space-separated winetricks verb IDs")
         content = dialog.get_content_area()
+        content.pack_start(self.hint(HELP["quick_verbs"]), False, False, 0)
         content.add(Gtk.Label(label="Verbs (space separated)", xalign=1.0))
         content.add(entry)
         dialog.show_all()
@@ -2320,7 +2716,8 @@ class App:
         lutris_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         lutris_page.set_border_width(8)
         lutris_page.pack_start(
-            Gtk.Label(label="Lutris game configuration", xalign=0.0), False, False, 0,
+            self.hint("Inspect and edit Lutris game config files. Writes show a diff and create a backup."),
+            False, False, 0,
         )
         self.lutris_config_store, lutris_view = self.make_tree(
             ["ID", "Name", "Runner", "Prefix", "Wine version", "Config file"],
@@ -2331,19 +2728,19 @@ class App:
         lutris_scrolled.set_min_content_height(180)
         self.lutris_config_view = lutris_view
         lutris_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, callback in (
-            ("Refresh", self.on_refresh_config),
-            ("Details", self.on_lutris_config_info),
-            ("Edit", self.on_lutris_config_edit),
+        for label, callback, tooltip in (
+            ("Refresh config views", self.on_refresh_config, HELP["config_refresh"]),
+            ("Lutris details", self.on_lutris_config_info, "Show the selected Lutris game's config values"),
+            ("Edit Lutris config", self.on_lutris_config_edit, "Preview and edit the selected Lutris game config"),
         ):
-            lutris_toolbar.pack_start(self.button(label, callback), False, False, 0)
+            lutris_toolbar.pack_start(self.button(label, callback, tooltip), False, False, 0)
         lutris_page.pack_start(lutris_toolbar, False, False, 0)
         lutris_page.pack_start(lutris_scrolled, True, True, 0)
 
         launcher_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         launcher_page.set_border_width(8)
         launcher_page.pack_start(
-            Gtk.Label(label="Launcher configuration (read-only)", xalign=0.0),
+            self.hint("Launcher configuration (read-only): select a row and open details."),
             False, False, 0,
         )
         self.launcher_config_store, launcher_view = self.make_tree(
@@ -2355,7 +2752,10 @@ class App:
         self.launcher_config_view = launcher_view
         launcher_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         launcher_toolbar.pack_start(
-            self.button("Details", self.on_launcher_config_info), False, False, 0,
+            self.button(
+                "Launcher config details", self.on_launcher_config_info,
+                "Show the selected launcher config view",
+            ), False, False, 0,
         )
         launcher_page.pack_start(launcher_toolbar, False, False, 0)
         launcher_page.pack_start(launcher_scrolled, True, True, 0)
@@ -2363,9 +2763,9 @@ class App:
         installer_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         installer_page.set_border_width(8)
         installer_page.pack_start(
-            Gtk.Label(
-                label="Installer scripts (metadata only; never executed or downloaded)",
-                xalign=0.0,
+            self.hint(
+                "Installer scripts (metadata only; never executed or downloaded). "
+                "Inspect a local YAML or POL file to record its metadata."
             ),
             False, False, 0,
         )
@@ -2380,10 +2780,14 @@ class App:
         self.installer_view = installer_view
         installer_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         installer_toolbar.pack_start(
-            self.button("Inspect file", self.on_inspect_installer), False, False, 0,
+            self.button(
+                "Inspect installer file", self.on_inspect_installer,
+                "Read a local installer script without executing or downloading anything",
+            ), False, False, 0,
         )
         installer_toolbar.pack_start(
-            self.button("Details", self.on_installer_info), False, False, 0,
+            self.button("Installer details", self.on_installer_info, "Show the selected installer metadata"),
+            False, False, 0,
         )
         installer_page.pack_start(installer_toolbar, False, False, 0)
         installer_page.pack_start(installer_scrolled, True, True, 0)
@@ -2411,26 +2815,29 @@ class App:
         heading.set_use_markup(True)
         box.pack_start(heading, False, False, 0)
         box.pack_start(
-            Gtk.Label(
-                label="Presets use the existing wrapper and environment fields. "
-                "Applying a preset shows a preview and creates a backup first.",
-                xalign=0.0,
-            ),
+            self.hint(HELP["profile_fields"] + " " + HELP["profile_selection"]),
             False, False, 0,
         )
         form = Gtk.Grid(column_spacing=6, row_spacing=6)
         self.profile_name_entry = Gtk.Entry()
         self.profile_name_entry.set_placeholder_text("Profile name")
+        self.profile_name_entry.set_tooltip_text("Name shown in the saved profile list")
         self.profile_hud_entry = Gtk.Entry()
         self.profile_hud_entry.set_placeholder_text("DXVK HUD (e.g. fps,devinfo)")
+        self.profile_hud_entry.set_tooltip_text("Comma-separated DXVK HUD pages, or blank to disable")
         self.profile_cap_entry = Gtk.Entry()
         self.profile_cap_entry.set_placeholder_text("Frame cap")
+        self.profile_cap_entry.set_tooltip_text("Numeric frame-rate cap, or blank to leave unchanged")
         self.profile_mangohud = Gtk.CheckButton(label="MangoHud")
+        self.profile_mangohud.set_tooltip_text("Include the MangoHud overlay in this preset")
         self.profile_vkbasalt = Gtk.CheckButton(label="vkBasalt")
+        self.profile_vkbasalt.set_tooltip_text("Include vkBasalt post-processing in this preset")
         self.profile_fsr = Gtk.CheckButton(label="Wine FSR")
+        self.profile_fsr.set_tooltip_text("Enable the Wine FSR scaling option in this preset")
         self.profile_sync = self.choice_combo(
             [(mode, mode) for mode in SYNC_MODES], "auto",
         )
+        self.profile_sync.set_tooltip_text(HELP["sync"])
         row = 0
         for label, widget in (
             ("Name", self.profile_name_entry),
@@ -2459,14 +2866,14 @@ class App:
         self.profile_status = Gtk.Label(label="", xalign=0.0)
         box.pack_start(self.profile_status, False, False, 0)
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, handler in (
-            ("Preview", self.on_profile_preview),
-            ("Apply to game", self.on_profile_apply_game),
-            ("Apply to prefix", self.on_profile_apply_prefix),
-            ("Apply globally", self.on_profile_apply_global),
-            ("Remove", self.on_profile_remove),
+        for label, handler, tooltip in (
+            ("Preview selection", self.on_profile_preview, "Preview the selected preset for the current game or prefix selection"),
+            ("Apply to selected game", self.on_profile_apply_game, "Use the game selected on the Games tab"),
+            ("Apply to selected prefix", self.on_profile_apply_prefix, "Use the prefix selected on the Prefixes tab"),
+            ("Apply globally", self.on_profile_apply_global, "Update global default preferences"),
+            ("Remove profile", self.on_profile_remove, "Delete the selected performance profile"),
         ):
-            toolbar.pack_start(self.button(label, handler), False, False, 0)
+            toolbar.pack_start(self.button(label, handler, tooltip), False, False, 0)
         box.pack_start(toolbar, False, False, 0)
         return box
 
@@ -2656,10 +3063,18 @@ class App:
         )
         dialog.add_buttons(
             Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
-            Gtk.STOCK_OK, Gtk.ResponseType.OK,
+            "Preview changes", Gtk.ResponseType.OK,
         )
         grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
-        dialog.get_content_area().add(grid)
+        content = dialog.get_content_area()
+        content.pack_start(
+            self.hint(
+                "Changes are previewed and written to Lutris config with a timestamped backup. "
+                "Lutris remains the owner of these files."
+            ),
+            False, False, 0,
+        )
+        content.add(grid)
         fields = {
             "exe": Gtk.Entry(text=str(info["exe"] or "")),
             "args": Gtk.Entry(text=str(info["args"] or "")),
@@ -2667,35 +3082,57 @@ class App:
             "working_dir": Gtk.Entry(text=str(info["working_dir"] or "")),
             "wine_version": Gtk.Entry(text=str(info["wine_version"] or "")),
         }
+        field_help = {
+            "exe": "Executable path recorded in this Lutris config",
+            "args": HELP["args"],
+            "prefix": "Prefix path recorded in this Lutris config",
+            "working_dir": HELP["workdir"],
+            "wine_version": "Wine/Proton version requested by this Lutris game",
+        }
+        for key, widget in fields.items():
+            widget.set_tooltip_text(field_help[key])
         toggles = {}
+        toggle_help = {
+            "dxvk": HELP["dxvk"], "vkd3d": HELP["vkd3d"],
+            "fsync": HELP["sync"], "esync": HELP["sync"],
+        }
         for key, label in (
             ("dxvk", "DXVK"), ("vkd3d", "VKD3D"),
             ("fsync", "FSync"), ("esync", "ESync"),
         ):
             button = Gtk.CheckButton(label=label)
+            button.set_tooltip_text(toggle_help[key])
             try:
                 button.set_active(parse_bool(info.get(key, False)))
             except EWTError:
                 button.set_active(False)
             toggles[key] = button
+        enhancements = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        for key in ("dxvk", "vkd3d", "fsync", "esync"):
+            enhancements.pack_start(toggles[key], False, False, 0)
         env_view = Gtk.TextView()
         env_view.get_buffer().set_text("\n".join(
             f"{key}={value}" for key, value in (info.get("env") or {}).items()
         ))
+        env_view.set_tooltip_text(HELP["env"])
         env_scrolled = Gtk.ScrolledWindow()
         env_scrolled.add(env_view)
         env_scrolled.set_min_content_height(100)
 
         rows = [
-            ("Executable", fields["exe"]), ("Arguments", fields["args"]),
-            ("Prefix", fields["prefix"]), ("Working directory", fields["working_dir"]),
-            ("Wine/Proton version", fields["wine_version"]),
-            ("", toggles["dxvk"]), ("", toggles["vkd3d"]),
-            ("", toggles["fsync"]), ("", toggles["esync"]),
-            ("Environment", env_scrolled),
+            ("Executable", fields["exe"], field_help["exe"]),
+            ("Arguments", fields["args"], HELP["args"]),
+            ("Prefix", fields["prefix"], field_help["prefix"]),
+            ("Working directory", fields["working_dir"], HELP["workdir"]),
+            ("Wine/Proton version", fields["wine_version"], field_help["wine_version"]),
+            ("Enhancements", enhancements, "Optional rendering and synchronization settings"),
+            ("Environment", env_scrolled, HELP["env"]),
         ]
-        for index, (label, widget) in enumerate(rows):
-            grid.attach(Gtk.Label(label=label, xalign=1.0), 0, index, 1, 1)
+        for index, (label, widget, tooltip) in enumerate(rows):
+            label_widget = Gtk.Label(label=label, xalign=1.0)
+            label_widget.set_tooltip_text(tooltip)
+            widget.set_tooltip_text(tooltip)
+            grid.attach(label_widget, 0, index, 1, 1)
             grid.attach(widget, 1, index, 1, 1)
         dialog.show_all()
         result = dialog.run()
@@ -2777,14 +3214,24 @@ class App:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_border_width(8)
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, callback in (
-            ("Scan fixes", self.on_scan_fixes), ("Apply", self.on_apply_fix),
-            ("Revert last", self.on_revert_fix), ("Mark reviewed", self.on_review_fix),
-            ("Edit recipe", self.on_edit_recipe), ("Details", self.on_fix_info),
-            ("Suggest fixes", self.on_suggest_fixes),
+        for label, callback, tooltip in (
+            ("Scan fixes", self.on_scan_fixes, "Reload curated fix recipes from the configured folder"),
+            ("Apply fix", self.on_apply_fix, HELP["fix_scope"]),
+            ("Revert last", self.on_revert_fix, "Undo the most recently applied fix"),
+            ("Review & enable", self.on_review_fix, HELP["review_fix"]),
+            ("Edit recipe", self.on_edit_recipe, "Open the selected recipe in your text editor"),
+            ("Fix details", self.on_fix_info, "Show the selected recipe's description and actions"),
+            ("Suggest fixes for selection", self.on_suggest_fixes, HELP["suggest_scope"]),
         ):
-            toolbar.pack_start(self.button(label, callback), False, False, 0)
+            toolbar.pack_start(self.button(label, callback, tooltip), False, False, 0)
         box.pack_start(toolbar, False, False, 0)
+        box.pack_start(
+            self.hint(
+                "Fix recipes are advisory metadata. Applying one previews actions and "
+                "asks for confirmation; no payloads are downloaded by EloWineTool."
+            ),
+            False, False, 0,
+        )
         box.pack_start(scrolled, True, True, 0)
         self.notebook.append_page(box, Gtk.Label(label="Fixes"))
 
@@ -2838,7 +3285,7 @@ class App:
         recipe.reviewed = True
         recipe.enabled = True
         save_recipe(self.ctx.paths, recipe)
-        self.log(f"Marked {recipe.name} as reviewed")
+        self.log(f"Reviewed and enabled {recipe.name}")
         self.refresh_fixes()
 
     def on_edit_recipe(self, _widget: Any = None) -> None:
@@ -2873,17 +3320,38 @@ class App:
             return
         Gtk = self.Gtk
         dialog = Gtk.Dialog(title=f"Apply {recipe.name}", transient_for=self.window, modal=True)
-        dialog.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OK, Gtk.ResponseType.OK)
+        dialog.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            "Preview & apply", Gtk.ResponseType.OK,
+        )
         grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
-        dialog.get_content_area().add(grid)
+        content = dialog.get_content_area()
+        content.pack_start(
+            self.hint(
+                f"Recipe target: {recipe.target}. Choose the matching game or prefix. "
+                "A prefix may be created automatically for a game-target recipe."
+            ),
+            False, False, 0,
+        )
+        content.add(grid)
         games = [("", "(none)")] + [(g["id"], g["name"]) for g in self.ctx.store.games().values()]
         prefixes = [("", "(none)")] + [(p["id"], p["name"]) for p in self.ctx.store.prefixes().values()]
         game_combo = self.choice_combo(games)
         prefix_combo = self.choice_combo(prefixes)
         runner_combo = self.choice_combo(self.runner_options(PREFIX_TYPES))
-        grid.attach(Gtk.Label(label="Game", xalign=1.0), 0, 0, 1, 1); grid.attach(game_combo, 1, 0, 1, 1)
-        grid.attach(Gtk.Label(label="Prefix", xalign=1.0), 0, 1, 1, 1); grid.attach(prefix_combo, 1, 1, 1, 1)
-        grid.attach(Gtk.Label(label="Runner", xalign=1.0), 0, 2, 1, 1); grid.attach(runner_combo, 1, 2, 1, 1)
+        target_help = {
+            "Game": "Game record used by this recipe, when the recipe targets a game",
+            "Prefix": "Prefix record used by this recipe, when the recipe targets a prefix",
+            "Runner": "Wine or Proton runner used for any prefix actions",
+        }
+        for index, (label, widget) in enumerate((
+            ("Game", game_combo), ("Prefix", prefix_combo), ("Runner", runner_combo),
+        )):
+            label_widget = Gtk.Label(label=label, xalign=1.0)
+            label_widget.set_tooltip_text(target_help[label])
+            widget.set_tooltip_text(target_help[label])
+            grid.attach(label_widget, 0, index, 1, 1)
+            grid.attach(widget, 1, index, 1, 1)
         dialog.show_all()
         result = dialog.run()
         values = (game_combo.get_active_id(), prefix_combo.get_active_id(), runner_combo.get_active_id())
@@ -2898,8 +3366,25 @@ class App:
         if not runner:
             return
 
+        dry_lines: list[str] = []
+        try:
+            apply_fix(
+                recipe, game, prefix, runner, self.ctx.settings, self.ctx.paths,
+                self.ctx.store, self.ctx.tools, dry_run=True, log=dry_lines.append,
+            )
+        except EWTError as exc:
+            self.show_error(exc)
+            return
+        preview = "\n".join(dry_lines) or f"Apply {recipe.name} to the selected target?"
+        if not self.confirm_changes(preview):
+            self.log("Fix application cancelled")
+            return
+
         def task() -> None:
-            apply_fix(recipe, game, prefix, runner, self.ctx.settings, self.ctx.paths, self.ctx.store, self.ctx.tools, log=self.log)
+            apply_fix(
+                recipe, game, prefix, runner, self.ctx.settings, self.ctx.paths,
+                self.ctx.store, self.ctx.tools, log=self.log,
+            )
             self.log(f"Applied {recipe.name}")
 
         self.async_task(task)
@@ -2924,72 +3409,89 @@ class App:
     def _build_settings_tab(self) -> None:
         Gtk = self.Gtk
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(8)
+        heading = Gtk.Label(label="<b>Settings</b>", xalign=0.0)
+        heading.set_use_markup(True)
+        box.pack_start(heading, False, False, 0)
+        box.pack_start(self.hint(HELP["settings_scope"]), False, False, 0)
+
         grid = Gtk.Grid(column_spacing=10, row_spacing=8, border_width=12)
         self.settings_widgets: dict[str, Any] = {}
 
-        def add_row(index: int, label: str, widget: Any, key: str) -> None:
-            grid.attach(Gtk.Label(label=label, xalign=1.0), 0, index, 1, 1)
+        def add_row(
+            index: int, label: str, widget: Any, key: str, tooltip: str | None = None,
+        ) -> None:
+            label_widget = Gtk.Label(label=label, xalign=1.0)
+            if tooltip:
+                label_widget.set_tooltip_text(tooltip)
+                widget.set_tooltip_text(tooltip)
+            grid.attach(label_widget, 0, index, 1, 1)
             grid.attach(widget, 1, index, 1, 1)
             self.settings_widgets[key] = widget
 
-        add_row(0, "Fixes folder", Gtk.Entry(), "fixes_dir")
-        add_row(1, "Prefixes folder", Gtk.Entry(), "prefixes_dir")
-        add_row(2, "Default runner", Gtk.ComboBoxText(), "default_runner_id")
+        add_row(0, "Fixes folder", Gtk.Entry(), "fixes_dir", HELP["folders"])
+        add_row(1, "Prefixes folder", Gtk.Entry(), "prefixes_dir", HELP["folders"])
+        add_row(2, "Default runner", Gtk.ComboBoxText(), "default_runner_id", HELP["runner"])
         toggles = (
-            ("gamemode", "Use GameMode by default"),
-            ("mangohud", "Use MangoHud by default"),
-            ("vkbasalt", "Use vkBasalt by default"),
-            ("gamescope", "Use Gamescope by default"),
-            ("umu", "Use UMU for Proton launches"),
+            ("gamemode", "Use GameMode by default", "Enable GameMode by default for relevant games"),
+            ("mangohud", "Use MangoHud by default", "Enable MangoHud by default for relevant games"),
+            ("vkbasalt", "Use vkBasalt by default", "Enable vkBasalt by default for relevant games"),
+            ("gamescope", "Use Gamescope by default", HELP["gamescope_default"]),
+            ("umu", "Use UMU for Proton launches", HELP["umu"]),
         )
-        for index, (key, label) in enumerate(toggles, start=3):
-            add_row(index, "", Gtk.CheckButton(label=label), key)
-        add_row(len(toggles) + 3, "Gamescope arguments", Gtk.Entry(), "gamescope_args")
-        save = self.button("Save settings", self.on_save_settings)
+        for index, (key, label, tooltip) in enumerate(toggles, start=3):
+            add_row(index, "", Gtk.CheckButton(label=label), key, tooltip)
+        add_row(
+            len(toggles) + 3, "Gamescope arguments", Gtk.Entry(), "gamescope_args",
+            HELP["gamescope_args"],
+        )
+        save = self.button("Save settings", self.on_save_settings, "Store these global preferences")
         grid.attach(save, 1, len(toggles) + 4, 1, 1)
         box.pack_start(grid, False, False, 0)
 
-        box.pack_start(Gtk.Label(label="Library import", xalign=0.0), False, False, 0)
         imports = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, callback in (
-            ("Import Steam", self.on_import_steam),
-            ("Scan folder", self.on_scan_folder),
-            ("Import ROMs", self.on_import_roms),
-            ("Import APKs", self.on_import_apks),
-            ("Import launchers", self.on_import_launchers),
-            ("Import Minecraft", self.on_import_minecraft),
-        ):
-            imports.pack_start(self.button(label, callback), False, False, 0)
+        imports.pack_start(
+            self.button("Go to Games for imports", self.open_games_tab, HELP["game_import"]),
+            False, False, 0,
+        )
         box.pack_start(imports, False, False, 0)
 
-        box.pack_start(Gtk.Label(label="Steam launch options", xalign=0.0), False, False, 0)
+        box.pack_start(
+            self.hint(HELP["steam_options"] + " Writes show a preview and create a backup."),
+            False, False, 0,
+        )
         steam_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         steam_box.pack_start(
-            self.button("Edit Steam options", self.on_edit_steam_options),
+            self.button(
+                "Edit Steam Launch Options", self.on_edit_steam_options, HELP["steam_options"],
+            ),
             False, False, 0,
         )
         steam_box.pack_start(
-            self.button("Sync Steam launch options", self.on_sync_steam_launch_options),
+            self.button(
+                "Sync Steam Launch Options", self.on_sync_steam_launch_options,
+                "Update matching Steam launch options from current game settings",
+            ),
             False, False, 0,
         )
         box.pack_start(steam_box, False, False, 0)
 
-        box.pack_start(
-            Gtk.Label(label="Config portability", xalign=0.0), False, False, 0,
-        )
+        box.pack_start(self.hint(HELP["portability"]), False, False, 0)
         portability = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        for label, handler in (
-            ("Export config", self.on_export_config),
-            ("Import config", self.on_import_config),
+        for label, handler, tooltip in (
+            ("Export config", self.on_export_config, "Export a portable JSON profile"),
+            ("Import config", self.on_import_config, "Import a portable JSON profile after preview"),
         ):
-            portability.pack_start(self.button(label, handler), False, False, 0)
+            portability.pack_start(self.button(label, handler, tooltip), False, False, 0)
         box.pack_start(portability, False, False, 0)
         self.config_profile_status = Gtk.Label(label="", xalign=0.0)
         box.pack_start(self.config_profile_status, False, False, 0)
 
-        box.pack_start(Gtk.Label(label="Updates", xalign=0.0), False, False, 0)
+        box.pack_start(self.hint(HELP["update"]), False, False, 0)
         updates = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.update_button = self.button("Update from GitHub", self.on_update_from_github)
+        self.update_button = self.button(
+            "Check & install update", self.on_update_from_github, HELP["update"],
+        )
         self.update_status = Gtk.Label(label=f"Installed: {__version__}", xalign=0.0)
         updates.pack_start(self.update_button, False, False, 0)
         updates.pack_start(self.update_status, False, False, 0)

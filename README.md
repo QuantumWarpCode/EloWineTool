@@ -126,7 +126,7 @@ This removes the pipx install and the desktop menu entry. It does not touch your
 
 ### Update an installed copy
 
-Open **Settings → Update from GitHub** in the GUI. EloWineTool reads the version published on the current `main` branch, downloads that source archive, reinstalls the pipx package and refreshes the desktop entry and icon. Your games, prefixes, fixes, settings and library state are not modified. Restart EloWineTool after the update completes.
+Open **Settings → Check & install update** in the GUI. EloWineTool reads the version published on the current `main` branch, asks for confirmation, then downloads that source archive, reinstalls the pipx package and refreshes the desktop entry and icon. Your games, prefixes, fixes, settings and library state are not modified. Restart EloWineTool after the update completes.
 
 `pipx` must be available on `PATH`; the updater never asks for a sudo password.
 
@@ -148,11 +148,13 @@ ewt gui
 
 Suggested order in the GUI:
 
-1. **Settings → Import Steam** for Steam games.
-2. **Settings → Import launchers** for Bottles/Heroic/itch/Lutris metadata.
-3. **Settings → Import Minecraft** for Java/Bedrock installations.
-4. **Settings → Import ROMs** and **Import APKs** for your collections.
-5. **Games → Add** or **Settings → Scan folder** for standalone games.
+1. **Games → Import games → Import installed Steam games** for Steam games.
+2. **Games → Import games → Import launcher games** for Bottles/Heroic/itch/Lutris games.
+3. **Games → Import games → Import Minecraft** for Java/Bedrock installations.
+4. **Games → Import games → Import ROMs** and **Import APKs** for your collections.
+5. **Games → Add** or **Games → Import games → Scan folder** for standalone games.
+
+All importers now live together in the **Games** tab. **Settings → Go to Games for imports** jumps there. Imports add metadata only; they never install or download games.
 
 Every importer is idempotent: running it again updates existing entries instead of duplicating them.
 
@@ -195,16 +197,16 @@ External config writes to Steam, Lutris, prefix drive mappings, performance prof
 
 `ewt gui` opens these tabs:
 
-- **Home** — cover grid; double-click a cover to launch, or right-click it for a **Launch** / **Edit** menu. **Show only installed** is checked by default; untick it to see owned-but-not-installed Steam games.
-- **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. **Steam owned** opens a browser-assisted Web API key prompt and previews changes before saving metadata. **Show only installed** is checked by default and mirrors the Home filter; the **Status** column marks not-installed entries. The edit dialog shows only settings relevant to the selected runner: Steam app IDs for Steam games, prefixes for Wine/Proton, RetroArch cores for RetroArch, Android fields for Waydroid/Lepton, and launcher handoffs for imported launcher entries. Steam Proton games also get a **Protontricks verbs** field directly in that dialog; Gamescope-relevant games get **Controller profile** notes. Hidden fields keep their stored values.
-- **Launchers** — inventory of launcher apps/storefront clients with metadata import. Individual games are not listed here; import them into **Games** instead. Native GOG Galaxy, Epic, EA App and Ubisoft Connect entries are marked **Metadata only** and cannot be launched here.
-- **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters, plus a read-only **Check available** action.
-- **Prefixes** — a **Prefixes** page with prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser**, **Run EXE** and **Shortcut** for managed prefixes, plus **Templates**, **Health** (read-only diagnostics), **Programs**, **Drives** and **Backup** sub-tabs.
-- **Config** — a **Lutris** page (game config inspector/editor), a **Launchers** page (read-only Bottles/Heroic/itch/Lutris config views), an **Installer metadata** page (read-only Lutris/PlayOnLinux script inspection) and a **Profiles** page for reusable performance presets.
-- **Fixes** — curated fix recipes, application history and a read-only **Suggest fixes** action.
-- **Settings** — all import actions, paths, wrapper preferences, **Edit Steam options**, **Sync Steam launch options**, portable config **Export/Import** and **Update from GitHub**.
+- **Home** — cover grid with **Launch selected** and **Edit selected** toolbar actions; double-click a cover to launch, or right-click it for the same two actions. **Show only installed** is checked by default, is shared with the Games tab, and has a tooltip explaining that it hides not-installed metadata records.
+- **Games** — **Add**, **Edit selected**, **Launch selected**, **Create desktop entry** and **Remove selected** act on the selected game. The **Import games** menu contains every importer, including **Import owned Steam games...**, which opens a browser-assisted Web API key prompt and previews changes before saving metadata. **Show only installed** mirrors the Home filter; the **Status** column marks not-installed entries. The edit dialog shows only settings relevant to the runner and handoff, with tooltips on Steam app IDs, launch commands, UMU IDs, wrappers, Waydroid/Lepton fields, environment lines and controller notes. Hidden fields keep their stored values.
+- **Launchers** — inventory of launcher apps/storefront clients, not individual games. **Refresh launchers**, **Launch launcher**, **Launcher details** and **Import games from launcher** are explicit about their scope; the Games tab also offers the same importer. Native GOG Galaxy, Epic, EA App and Ubisoft Connect entries are marked **Metadata only** and cannot be launched here.
+- **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters that apply only to this tab. **Runner details** replaces the generic **Details** label; **Check available** is a read-only upstream version check.
+- **Prefixes** — the **Prefixes** sub-tab states that actions use the selected prefix. **Configure** covers Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment with tooltips, and **Repair (wineboot -u)** names its side effect. **Verb browser**, **Enter verbs**, **Run EXE** and **Create prefix shortcut** have descriptive labels; **Templates**, **Health** (read-only diagnostics), **Programs**, **Drives** and **Backup** sub-tabs each explain which selection they use.
+- **Config** — **Lutris** explains preview/backup behavior and uses **Refresh config views**, **Lutris details** and **Edit Lutris config**. **Launcher config** and **Installer metadata** are read-only, and the installer action is **Inspect installer file**. **Profiles** explains that **Apply to selected game** and **Apply to selected prefix** use the current selections on those tabs, while **Apply globally** changes defaults.
+- **Fixes** — curated fix recipes and application history. **Apply fix** shows a dry-run preview and asks for confirmation, **Review & enable** clearly enables a recipe, and **Suggest fixes for selection** is advisory only.
+- **Settings** — global paths and preferences with field tooltips, **Go to Games for imports**, **Edit/Sync Steam Launch Options**, portable config **Export/Import** and **Check & install update**. The update button explains that it downloads and reinstalls code after confirmation.
 
-Steam must be fully exited before editing or syncing Launch Options; otherwise Steam can overwrite them when it closes. Lutris config edits and Steam writes show a diff and create a timestamped backup before they touch the original file.
+Steam must be fully exited before editing or syncing Launch Options; otherwise Steam can overwrite them when it closes. Lutris config edits and Steam writes show a diff and create a timestamped backup before they touch the original file. Complex controls across the GUI use hover tooltips and short hints so their side effects and selection scope are visible without leaving the tab.
 
 ### Roadmap slots
 
@@ -216,7 +218,7 @@ The scope-approved versions of Lutris install scripts, PlayOnLinux installers an
 
 Prefix templates capture architecture, runner, and the same config fields as **Configure**, with an optional saved verb set. Applying a template updates only those metadata fields; pending winetricks verbs are listed but never installed by that action — use the Verb browser to install them with its existing dry-run/confirm flow. Cloning creates a fresh metadata record whose prefix directory is created on first use; no prefix files are copied. Both operations refuse Steam- and Lutris-owned prefixes.
 
-**Run EXE** and **Shortcut** in the Prefixes toolbar work only on EloWineTool-managed prefixes with a Wine or Proton runner. Running an EXE shows the exact command before asking for confirmation and logs output like a normal game launch. Shortcuts call `ewt prefixes run` so they inherit the same prefix, runner, and environment. Use `--args=--flag` on the CLI when arguments start with a dash.
+**Run EXE** and **Create prefix shortcut** in the Prefixes toolbar work only on EloWineTool-managed prefixes with a Wine or Proton runner. Running an EXE shows the exact command before asking for confirmation and logs output like a normal game launch. Prefix shortcuts call `ewt prefixes run` so they inherit the same prefix, runner, and environment; they are separate from a game desktop entry. Use `--args=--flag` on the CLI when arguments start with a dash.
 
 ### Protontricks
 
@@ -242,7 +244,7 @@ Protontricks is not bundled or installed by EloWineTool. It is used only when `p
 
 `ewt profiles export <target>` writes a portable JSON profile of games, prefixes, verb sets, templates and preferences. Personal paths and credential-like fields are scrubbed, and exports are refused inside the repository. `ewt profiles import <source>` is additive: existing records keep their IDs, preferences are untouched, and the library state is backed up first.
 
-`ewt fixes suggest --prefix <id>` (or the **Suggest fixes** button in the GUI) offers advisory verbs and fixes based on local game/prefix metadata and missing DLL hints. It never installs anything; use the existing verb and fix flows, which keep their dry-run and confirmation steps, to act on a suggestion.
+`ewt fixes suggest --prefix <id>` (or **Fixes → Suggest fixes for selection** in the GUI) offers advisory verbs and fixes based on the current game or prefix selection and local metadata. It never installs anything; use the existing verb and fix flows, which keep their dry-run and confirmation steps, to act on a suggestion.
 
 In the game edit dialog, wrapper selectors use **Use global setting**, **Always on** and **Never**. **Use global setting** removes that game's override; **Always on** forces Gamescope even on a handoff. Steam games still need EloWineTool's Gamescope prefix in Steam's own Launch Options, because Steam launches its own process.
 
@@ -304,7 +306,7 @@ ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%
 
 ## Launchers
 
-The **Launchers** tab is an inventory plus read-only config views; launcher apps are never imported as games, and individual games such as Need for Speed Unbound are not listed there. Use **Settings → Library import → Lutris** (or `ewt games import-launchers lutris`) to put them in **Games**. Detection covers Steam, Lutris, Bottles, Heroic, itch.io, the Minecraft Launcher and BedrockOnLinux, plus storefront clients installed through Lutris such as EA App, Battle.net, Epic Games Store, GOG Galaxy, Ubisoft Connect, Origin, Rockstar Games Launcher and Riot Client.
+The **Launchers** tab is an inventory plus read-only config views; launcher apps are never imported as games, and individual games such as Need for Speed Unbound are not listed there. Use **Games → Import games → Import launcher games** (or `ewt games import-launchers lutris`) to put them in **Games**. Detection covers Steam, Lutris, Bottles, Heroic, itch.io, the Minecraft Launcher and BedrockOnLinux, plus storefront clients installed through Lutris such as EA App, Battle.net, Epic Games Store, GOG Galaxy, Ubisoft Connect, Origin, Rockstar Games Launcher and Riot Client.
 
 ```sh
 ewt launchers list
@@ -327,7 +329,7 @@ ewt scripts import ~/installers/game.yml --dry-run
 ewt scripts import ~/installers/game.yml --yes
 ```
 
-`inspect` prints the parsed metadata and risk flags. `import` first shows a preview; only `--yes` saves an inert game record whose notes contain the metadata. Those records are marked `metadata_only`: they cannot be launched, and EloWineTool never turns installer directives into commands. The GUI equivalent is **Config → Installer metadata → Inspect file**.
+`inspect` prints the parsed metadata and risk flags. `import` first shows a preview; only `--yes` saves an inert game record whose notes contain the metadata. Those records are marked `metadata_only`: they cannot be launched, and EloWineTool never turns installer directives into commands. The GUI equivalent is **Config → Installer metadata → Inspect installer file**.
 
 ### Controller handoff
 

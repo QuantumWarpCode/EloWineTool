@@ -92,12 +92,16 @@ from elowinetool.games import (  # noqa: E402
 )
 try:  # PyGObject is GUI-only; the CLI test suite must run without it.
     from elowinetool.gui import (  # noqa: E402
+        GAME_FIELD_HELP,
+        HELP,
         PLANNED_GUI_SLOTS,
         game_row,
     )
 except ImportError as exc:  # pragma: no cover - depends on the host
     game_row = None  # type: ignore[assignment]
     PLANNED_GUI_SLOTS = {}  # type: ignore[assignment]
+    HELP = {}  # type: ignore[assignment]
+    GAME_FIELD_HELP = {}  # type: ignore[assignment]
     GUI_IMPORT_ERROR = str(exc)
 else:
     GUI_IMPORT_ERROR = ""
@@ -1313,6 +1317,28 @@ class TestGuiGameRow(unittest.TestCase):
         self.assertEqual(row[2], "Steam client")
         self.assertEqual(len(row), 7)
         self.assertEqual(row[6], "Installed")
+
+
+@unittest.skipIf(game_row is None, f"PyGObject unavailable: {GUI_IMPORT_ERROR}")
+class TestGuiHelp(unittest.TestCase):
+    def test_shared_help_entries_have_text(self):
+        self.assertTrue(HELP)
+        for key, text in HELP.items():
+            with self.subTest(key=key):
+                self.assertIsInstance(text, str)
+                self.assertTrue(text.strip())
+
+    def test_relevant_game_fields_have_descriptions(self):
+        fields: set[str] = set()
+        for runner_type in (
+            "wine", "proton", "steam", "retroarch", "waydroid", "lepton", "native",
+        ):
+            fields.update(relevant_game_fields({}, runner_type))
+        fields.update(relevant_game_fields(
+            {"launch_command": "lutris rungameid 1"}, "native",
+        ))
+        self.assertTrue(fields)
+        self.assertFalse(fields.difference(GAME_FIELD_HELP))
 
 
 class TestRunnerFlavors(unittest.TestCase):
