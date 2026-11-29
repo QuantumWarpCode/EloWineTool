@@ -110,7 +110,8 @@ def detect_launchers(tools: dict[str, str] | None = None) -> list[LauncherInstal
 
     These are inventory entries only. They are not registered as EloWineTool
     runners; Lutris clients are launched through Lutris so its Wine/Proton
-    configuration is preserved.
+    configuration is preserved. Individual Lutris games are not listed here:
+    they belong in the Games library through ``import_launchers()``.
     """
     entries: list[LauncherInstallation] = []
     seen: set[str] = set()
@@ -148,8 +149,6 @@ def detect_launchers(tools: dict[str, str] | None = None) -> list[LauncherInstal
     lutris = find_tool("lutris")
     if lutris:
         for entry in _lutris_client_entries(lutris):
-            add(entry)
-        for entry in _lutris_game_entries(lutris):
             add(entry)
 
     for launcher_id, display, kind, candidates in METADATA_LAUNCHERS:
@@ -425,41 +424,6 @@ def _lutris_client_entries(lutris: Path) -> list[LauncherInstallation]:
             path=path,
             version=_lutris_client_version(path),
             details=f"Installed through Lutris ({record.get('runner') or 'wine'}) at {path}.",
-        ))
-    return entries
-
-
-def _lutris_game_entries(lutris: Path) -> list[LauncherInstallation]:
-    """Inventory games installed through Lutris, not just launcher clients."""
-    entries: list[LauncherInstallation] = []
-    seen: set[str] = set()
-    for record in _lutris_records():
-        name = str(record.get("name") or "")
-        slug = str(record.get("slug") or "")
-        if not name or _match_lutris_client(name, slug):
-            continue
-        target = _resolve_lutris_target(record)
-        if not target:
-            continue
-        key = f"{slugify(name)}-{record.get('id') or slugify(slug)}"
-        if key in seen:
-            continue
-        seen.add(key)
-        prefix_raw = record.get("prefix") or record.get("directory")
-        path = expand(str(prefix_raw)) if prefix_raw else target.parent
-        game_id = record.get("id")
-        uri = f"lutris:rungameid/{game_id}" if game_id else f"lutris:rungame/{slug}"
-        entries.append(LauncherInstallation(
-            id=f"lutris-game-{key}",
-            name=name,
-            kind="Lutris game",
-            source="lutris",
-            command=[str(lutris), uri],
-            path=path,
-            details=(
-                f"Installed through Lutris ({record.get('runner') or 'native'}). "
-                f"Executable: {target}."
-            ),
         ))
     return entries
 

@@ -1880,7 +1880,7 @@ class TestNativeDetection(unittest.TestCase):
 
 
 class TestLauncherDetection(unittest.TestCase):
-    def test_detect_launchers_includes_lutris_clients_and_games(self):
+    def test_detect_launchers_excludes_lutris_games(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
@@ -1967,12 +1967,12 @@ class TestLauncherDetection(unittest.TestCase):
             self.assertEqual(ea.command, [str(lutris), "lutris:rungameid/1"])
             self.assertEqual(ea.version, "13.836.0.6349")
 
-            nfs = by_id["lutris-game-need-for-speed-unbound-2"]
-            self.assertEqual(nfs.kind, "Lutris game")
-            self.assertEqual(nfs.name, "Need for Speed Unbound")
-            self.assertEqual(nfs.command, [str(lutris), "lutris:rungameid/2"])
-            self.assertEqual(nfs.path, game_dir)
-            self.assertNotIn("lutris-game-ea-app-1", by_id)
+            self.assertFalse(any(
+                entry.id.startswith("lutris-game-") for entry in entries
+            ))
+            self.assertFalse(any(
+                "Need for Speed" in entry.name for entry in entries
+            ))
 
     def test_native_storefronts_are_metadata_only(self):
         with tempfile.TemporaryDirectory() as tmp:

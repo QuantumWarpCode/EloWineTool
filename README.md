@@ -197,7 +197,7 @@ External config writes to Steam, Lutris, prefix drive mappings, performance prof
 
 - **Home** — cover grid; double-click a cover to launch, or right-click it for a **Launch** / **Edit** menu.
 - **Games** — add, edit, launch, create desktop entries and remove games; double-click to launch. The edit dialog shows only settings relevant to the selected runner: Steam app IDs for Steam games, prefixes for Wine/Proton, RetroArch cores for RetroArch, Android fields for Waydroid/Lepton, and launcher handoffs for imported launcher entries. Steam Proton games also get a **Protontricks verbs** field directly in that dialog; Gamescope-relevant games get **Controller profile** notes. Hidden fields keep their stored values.
-- **Launchers** — inventory of launcher apps/storefront clients with metadata import. Native GOG Galaxy, Epic, EA App and Ubisoft Connect entries are marked **Metadata only** and cannot be launched here.
+- **Launchers** — inventory of launcher apps/storefront clients with metadata import. Individual games are not listed here; import them into **Games** instead. Native GOG Galaxy, Epic, EA App and Ubisoft Connect entries are marked **Metadata only** and cannot be launched here.
 - **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters, plus a read-only **Check available** action.
 - **Prefixes** — a **Prefixes** page with prefix records, **Configure** for Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment, **Verb browser**, **Run EXE** and **Shortcut** for managed prefixes, plus **Templates**, **Health** (read-only diagnostics), **Programs**, **Drives** and **Backup** sub-tabs.
 - **Config** — a **Lutris** page (game config inspector/editor), a **Launchers** page (read-only Bottles/Heroic/itch/Lutris config views), an **Installer metadata** page (read-only Lutris/PlayOnLinux script inspection) and a **Profiles** page for reusable performance presets.
@@ -289,7 +289,7 @@ ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%
 
 ## Launchers
 
-The **Launchers** tab is an inventory plus read-only config views; launcher apps are never imported as games. Detection covers Steam, Lutris, Bottles, Heroic, itch.io, the Minecraft Launcher and BedrockOnLinux, plus storefront clients installed through Lutris such as EA App, Battle.net, Epic Games Store, GOG Galaxy, Ubisoft Connect, Origin, Rockstar Games Launcher and Riot Client.
+The **Launchers** tab is an inventory plus read-only config views; launcher apps are never imported as games, and individual games such as Need for Speed Unbound are not listed there. Use **Settings → Library import → Lutris** (or `ewt games import-launchers lutris`) to put them in **Games**. Detection covers Steam, Lutris, Bottles, Heroic, itch.io, the Minecraft Launcher and BedrockOnLinux, plus storefront clients installed through Lutris such as EA App, Battle.net, Epic Games Store, GOG Galaxy, Ubisoft Connect, Origin, Rockstar Games Launcher and Riot Client.
 
 ```sh
 ewt launchers list
