@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -32,6 +31,12 @@ from .config_profiles import (
     read_profile,
 )
 from .dependency_suggestions import describe_suggestions, suggest
+from .desktop_entries import (
+    apply_plan as apply_desktop_entry_plan,
+    build_plan as build_desktop_entry_plan,
+    describe_plan as describe_desktop_entry_plan,
+    write_entry as write_desktop_entry,
+)
 from .drive_manager import (
     apply_change as apply_drive_change,
     describe_change as describe_drive_change,
@@ -773,9 +778,32 @@ def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
         if returncode not in (None, 0):
             raise EWTError(f"Game exited with status {returncode}")
     elif action == "desktop":
-        game = _game_by_id(ctx, args.id)
-        create_desktop_entry(game, ctx.paths)
-        ctx.emit({"path": str(ctx.paths.desktop_dir / f"ewt-{game['id']}.desktop")}, f"Created desktop entry for {game['name']}")
+        if args.all and args.id:
+            raise EWTError("Use either a game ID or --all, not both")
+        if args.all:
+            games = list(ctx.store.games().values())
+        elif args.id:
+            games = [_game_by_id(ctx, args.id)]
+        else:
+            raise EWTError("Provide a game ID or use --all")
+        plan = build_desktop_entry_plan(games, ctx.paths)
+        preview = describe_desktop_entry_plan(plan, dry_run=args.dry_run)
+        ctx.emit({
+            "dry_run": args.dry_run,
+            "preview": preview,
+            "entries": [item.to_dict() for item in plan],
+        }, preview)
+        if args.dry_run or not any(item.action == "create" for item in plan):
+            return
+        if not confirm_changes(args, preview):
+            return
+        created = apply_desktop_entry_plan(plan)
+        skipped = len(plan) - len(created)
+        ctx.emit({
+            "created": [str(path) for path in created],
+            "skipped": [item.to_dict() for item in plan if item.action != "create"],
+            "preview": preview,
+        }, f"Created {len(created)} desktop entr{'y' if len(created) == 1 else 'ies'}; skipped {skipped}")
     elif action == "steam-launch-options":
         game = _game_by_id(ctx, args.id)
         appid = str(game.get("steam_appid") or "")
@@ -1186,24 +1214,10 @@ def cmd_lutris(args: argparse.Namespace, ctx: Context) -> None:
 
 
 def create_desktop_entry(game: dict[str, Any], paths: Paths) -> Path:
+    """Low-level single-game writer; higher-level flows use the safety plan."""
     if not is_game_installed(game):
         raise EWTError("Cannot create a desktop entry for a game that is not installed")
-    entry = paths.desktop_dir / f"ewt-{game['id']}.desktop"
-    name = str(game["name"]).replace("\n", " ").replace("\r", " ")
-    entry.write_text(
-        "\n".join([
-            "[Desktop Entry]",
-            "Type=Application",
-            f"Name={name}",
-            f"Exec=ewt games launch {shlex.quote(str(game['id']))}",
-            "Comment=Launched by EloWineTool",
-            "Categories=Game;",
-            "Terminal=false",
-            "",
-        ]),
-        encoding="utf-8",
-    )
-    return entry
+    return write_desktop_entry(game, paths.desktop_dir)
 
 
 # -- config / doctor -----------------------------------------------------
@@ -1440,7 +1454,13 @@ def build_parser() -> argparse.ArgumentParser:
     games_sub.add_parser("import-minecraft")
     g_launch = games_sub.add_parser("launch")
     g_launch.add_argument("id"); g_launch.add_argument("--runner"); g_launch.add_argument("--prefix"); g_launch.add_argument("--no-wait", action="store_true"); g_launch.add_argument("--dry-run", action="store_true")
-    g_desktop = games_sub.add_parser("desktop"); g_desktop.add_argument("id")
+    g_desktop = games_sub.add_parser(
+        "desktop", help="create missing desktop entries for one game or --all",
+    )
+    g_desktop.add_argument("id", nargs="?", help="game ID (omit with --all)")
+    g_desktop.add_argument("--all", action="store_true", help="process the whole library")
+    g_desktop.add_argument("--dry-run", action="store_true", help="preview without writing")
+    g_desktop.add_argument("--yes", action="store_true", help="confirm the previewed writes")
     g_steamopts = games_sub.add_parser("steam-launch-options", help="read or set Steam Launch Options")
     g_steamopts.add_argument("id")
     g_steamopts.add_argument("options", nargs="?", help="set options; omit to show current")

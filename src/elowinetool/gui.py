@@ -9,8 +9,13 @@ from typing import Any, Callable
 
 from . import __version__
 from .catalog import filter_runners
-from .cli import Context, create_desktop_entry
+from .cli import Context
 from .config_bridge import apply_changes, preview_changes
+from .desktop_entries import (
+    apply_plan as apply_desktop_entry_plan,
+    build_plan as build_desktop_entry_plan,
+    describe_plan as describe_desktop_entry_plan,
+)
 from .config_profiles import (
     create_profile,
     export_profile,
@@ -146,8 +151,14 @@ HELP: dict[str, str] = {
     "launcher_import": "Import individual games from detected launchers into the Games tab.",
     "minecraft_import": "Detect installed Java and Bedrock Minecraft editions.",
     "desktop_entry": (
-        "Create a local .desktop file that launches this game through EloWineTool. "
-        "Not available for games that are not installed."
+        "Create a local .desktop file that launches the selected game through "
+        "EloWineTool. Existing EloWineTool or source-launcher entries are skipped, "
+        "and the write is previewed before it happens."
+    ),
+    "desktop_entries_all": (
+        "Create missing desktop entries for all installed games. Games that already "
+        "have an entry from Steam, Lutris, Heroic, itch.io, Bottles, Minecraft or "
+        "Waydroid are skipped so launch menus do not get duplicates."
     ),
     "runner": "Choose the installed runner used by this library record.",
     "type": "Choose whether this entry targets a Windows EXE, RetroArch ROM, or Android APK.",
@@ -481,7 +492,7 @@ class App:
             Gtk.STOCK_OK, Gtk.ResponseType.OK,
         )
         label = Gtk.Label(
-            label="Review the diff. A timestamped backup will be created before writing.",
+            label="Review the changes before writing. Existing files are backed up when modified.",
             xalign=0.0,
         )
         label.set_line_wrap(True)
@@ -832,6 +843,10 @@ class App:
         ], HELP["game_import"]), False, False, 0)
         toolbar.pack_start(
             self.button("Create desktop entry", self.on_desktop_entry, HELP["desktop_entry"]),
+            False, False, 0,
+        )
+        toolbar.pack_start(
+            self.button("Create desktop entries", self.on_desktop_entries_all, HELP["desktop_entries_all"]),
             False, False, 0,
         )
         toolbar.pack_start(
@@ -1281,18 +1296,32 @@ class App:
 
         self.async_task(task)
 
+    def _create_desktop_entries(self, games: list[dict[str, Any]]) -> None:
+        try:
+            plan = build_desktop_entry_plan(games, self.ctx.paths)
+            preview = describe_desktop_entry_plan(plan)
+            if not any(item.action == "create" for item in plan):
+                self.log("No desktop entries need to be created")
+                return
+            if not self.confirm_changes(preview):
+                return
+            created = apply_desktop_entry_plan(plan)
+        except EWTError as exc:
+            self.show_error(exc)
+            return
+        for path in created:
+            self.log(f"Desktop entry: {path}")
+
     def on_desktop_entry(self, _widget: Any = None) -> None:
         row = self.selected(self.games_view)
         if not row:
             return
         game = self.ctx.store.get_game(row[0])
         if game:
-            try:
-                path = create_desktop_entry(game, self.ctx.paths)
-            except EWTError as exc:
-                self.show_error(exc)
-                return
-            self.log(f"Desktop entry: {path}")
+            self._create_desktop_entries([game])
+
+    def on_desktop_entries_all(self, _widget: Any = None) -> None:
+        self._create_desktop_entries(list(self.ctx.store.games().values()))
 
     def on_import_steam(self, _widget: Any = None) -> None:
         def task() -> None:

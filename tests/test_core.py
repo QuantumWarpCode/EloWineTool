@@ -2556,6 +2556,135 @@ class TestRobustness(unittest.TestCase):
             self.assertIn("Name=Demo", text)
 
 
+class TestDesktopEntries(unittest.TestCase):
+    def test_bulk_plan_previews_and_creates_only_missing_entries(self):
+        from elowinetool.desktop_entries import apply_plan, build_plan, describe_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            paths.ensure()
+            games = [
+                make_game("Demo", source="manual"),
+                make_game("Owned Only", source="steam-owned", installed=False),
+            ]
+            plan = build_plan(games, paths, desktop_files=[])
+            preview = describe_plan(plan, dry_run=True)
+            self.assertIn("dry run", preview)
+            self.assertIn("CREATE Demo", preview)
+            self.assertIn("SKIP Owned Only", preview)
+            self.assertFalse((paths.desktop_dir / "ewt-demo.desktop").exists())
+
+            created = apply_plan(plan)
+            self.assertEqual([path.name for path in created], ["ewt-demo.desktop"])
+            self.assertIn("Exec=ewt games launch demo", created[0].read_text(encoding="utf-8"))
+            self.assertFalse((paths.desktop_dir / "ewt-owned-only.desktop").exists())
+
+    def test_steam_desktop_entry_is_detected_by_app_id(self):
+        from elowinetool.desktop_entries import build_plan, load_desktop_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            paths.ensure()
+            existing = paths.desktop_dir / "Beat Saber.desktop"
+            existing.write_text(
+                "[Desktop Entry]\nName=Beat Saber\nExec=steam steam://rungameid/620980\n",
+                encoding="utf-8",
+            )
+            game = make_game("Beat Saber", source="steam", steam_appid="620980")
+            plan = build_plan(
+                [game], paths,
+                desktop_files=load_desktop_files([paths.desktop_dir]),
+            )
+            self.assertEqual(plan[0].action, "skip-source")
+            self.assertEqual(plan[0].existing_entry, existing)
+            self.assertIn("620980", plan[0].reason)
+
+    def test_lutris_desktop_entry_is_detected_by_uri(self):
+        from elowinetool.desktop_entries import build_plan, load_desktop_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            paths.ensure()
+            existing = paths.desktop_dir / "net.lutris.unbound.desktop"
+            existing.write_text(
+                "[Desktop Entry]\nName=Need for Speed Unbound\n"
+                "Exec=env LUTRIS_SKIP_INIT=1 lutris lutris:rungameid/2\n",
+                encoding="utf-8",
+            )
+            game = make_game(
+                "Need for Speed Unbound", source="lutris",
+                launch_command=["/usr/bin/lutris", "lutris:rungameid/2"],
+            )
+            plan = build_plan(
+                [game], paths,
+                desktop_files=load_desktop_files([paths.desktop_dir]),
+            )
+            self.assertEqual(plan[0].action, "skip-source")
+            self.assertIn("game ID 2", plan[0].reason)
+
+    def test_lutris_id_prefix_does_not_match_another_id(self):
+        from elowinetool.desktop_entries import build_plan, load_desktop_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            paths.ensure()
+            (paths.desktop_dir / "Distance.desktop").write_text(
+                "[Desktop Entry]\nName=Distance\nExec=steam steam://rungameid/233610\n",
+                encoding="utf-8",
+            )
+            game = make_game(
+                "Need for Speed Unbound", source="lutris",
+                launch_command=["/usr/bin/lutris", "lutris:rungameid/2"],
+            )
+            plan = build_plan(
+                [game], paths,
+                desktop_files=load_desktop_files([paths.desktop_dir]),
+            )
+            self.assertEqual(plan[0].action, "create")
+
+    def test_bare_app_id_does_not_match_a_non_steam_entry(self):
+        from elowinetool.desktop_entries import build_plan, load_desktop_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            paths.ensure()
+            (paths.desktop_dir / "net.lutris.ea-app-1.desktop").write_text(
+                "[Desktop Entry]\nName=EA App\nExec=lutris lutris:rungameid/1\n",
+                encoding="utf-8",
+            )
+            game = make_game("Different Game", source="steam", steam_appid="1")
+            plan = build_plan(
+                [game], paths,
+                desktop_files=load_desktop_files([paths.desktop_dir]),
+            )
+            self.assertEqual(plan[0].action, "create")
+
+    def test_existing_elo_desktop_entry_is_skipped(self):
+        from elowinetool.desktop_entries import apply_plan, build_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            paths.ensure()
+            existing = paths.desktop_dir / "ewt-demo.desktop"
+            existing.write_text("[Desktop Entry]\nName=Old\n", encoding="utf-8")
+            plan = build_plan([make_game("Demo")], paths, desktop_files=[])
+            self.assertEqual(plan[0].action, "skip-ewt")
+            self.assertEqual(apply_plan(plan), [])
+            self.assertEqual(existing.read_text(encoding="utf-8"), "[Desktop Entry]\nName=Old\n")
+
+    def test_desktop_all_parser_flags(self):
+        args = build_parser().parse_args(["games", "desktop", "--all", "--dry-run"])
+        self.assertTrue(args.all)
+        self.assertTrue(args.dry_run)
+        self.assertIsNone(args.id)
+
+
 class TestConfigBridge(unittest.TestCase):
     def test_preview_backup_and_confirmation(self):
         with tempfile.TemporaryDirectory() as tmp:
