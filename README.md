@@ -361,7 +361,7 @@ ewt config set extra_minecraft_paths '["/path/to/minecraft"]'
 ewt config set extra_apk_paths '["/path/to/apks"]'
 ```
 
-Java imports launch the existing launcher; the game notes tell you which version to select. BedrockOnLinux entries call `bedrock-on-linux play` so its bundled Proton/prefix is used.
+Java imports launch the existing launcher; the game notes tell you which version to select. When a distribution ships `minecraft-launcher.sh` alongside the raw binary, EWT prefers that wrapper because the system desktop entry uses it to clear stale `webcache2/CEF_VERSION` data. BedrockOnLinux entries call `bedrock-on-linux play` so its bundled Proton/prefix is used.
 
 ## Android apps
 

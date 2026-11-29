@@ -71,6 +71,10 @@ BEDROCK_COMMANDS = (
 )
 
 JAVA_COMMANDS = (
+    # Distributions such as Arch ship a wrapper next to the raw launcher and
+    # use it in the desktop entry to clear a stale webcache2/CEF_VERSION
+    # marker. Prefer that wrapper so EWT launches the same way as the icon.
+    ("minecraft-launcher.sh", "Official Minecraft Launcher"),
     ("minecraft-launcher", "Official Minecraft Launcher"),
     ("minecraft", "Minecraft launcher"),
 )

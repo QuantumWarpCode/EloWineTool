@@ -2266,6 +2266,19 @@ class TestMinecraftDetection(unittest.TestCase):
         self.assertEqual(java[0].runner_id, "native-linux")
         self.assertFalse(any(entry.edition == "Bedrock" for entry in entries))
 
+    def test_official_java_prefers_distribution_wrapper(self):
+        version_dir = self.home / ".minecraft/versions/1.21.10"
+        version_dir.mkdir(parents=True)
+        (version_dir / "1.21.10.json").write_text(
+            '{"id": "1.21.10", "type": "release"}', encoding="utf-8"
+        )
+        entries = self._detect({
+            "minecraft-launcher.sh": "minecraft-launcher.sh",
+            "minecraft-launcher": "minecraft-launcher",
+        })
+        java = next(entry for entry in entries if entry.edition == "Java")
+        self.assertEqual(java.exe, self.bin / "minecraft-launcher.sh")
+
     def test_prism_instance_uses_launch_argument(self):
         instance = self.home / ".local/share/PrismLauncher/instances/FabulouslyOptimized"
         instance.mkdir(parents=True)
