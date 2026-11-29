@@ -186,6 +186,7 @@ ewt --json games list
 | Drives | `ewt drives list <prefix-id>`, `ewt drives add <prefix-id> D /path --dry-run`, `ewt drives remove <prefix-id> D --dry-run` |
 | Backup | `ewt backup export <prefix-id> ~/backups/prefix.tar.gz --files --dry-run`, `ewt backup restore ~/backups/prefix.tar.gz --prefix <id> --dry-run` |
 | Profiles | `ewt profiles list`, `ewt profiles save "Fast" --mangohud --fsr --sync-mode fsync`, `ewt profiles dry-run <id> --game <game-id>`, `ewt profiles apply <id> --game <game-id> --yes`, `ewt profiles export ~/config.json --dry-run`, `ewt profiles import ~/config.json --dry-run` |
+| Known configs | `ewt known-configs list`, `ewt known-configs import <file> --dry-run`, `ewt known-configs import <file> --yes`, `ewt known-configs info <id>`, `ewt known-configs apply <id> --dry-run`, `ewt known-configs apply <id> --yes`, `ewt known-configs remove <id> --dry-run` |
 | Config | `ewt config show`, `ewt config set preferences.gamemode true`, `ewt config edit`, `ewt config paths` |
 | Other | `ewt launchers list`, `ewt minecraft list`, `ewt doctor`, `ewt gui`, `ewt --version` |
 
@@ -245,6 +246,8 @@ Protontricks is not bundled or installed by EloWineTool. It is used only when `p
 `ewt profiles save "Fast" --mangohud --fsr --sync-mode fsync` stores a preset in settings. A preset can be previewed with `ewt profiles dry-run <id>`, applied to a game, a prefix or global preferences with `ewt profiles apply <id>`, and removed with `ewt profiles remove <id>`. Presets reuse the existing wrapper and environment fields rather than adding a new launch path.
 
 `ewt profiles export <target>` writes a portable JSON profile of games, prefixes, verb sets, templates and preferences. Personal paths and credential-like fields are scrubbed, and exports are refused inside the repository. `ewt profiles import <source>` is additive: existing records keep their IDs, preferences are untouched, and the library state is backed up first.
+
+Known configs are a second portable format for shareable launcher fixes. `elowinetool-known-config` v1 files use a generic `launcher`, `match` and `settings` shape; the current adapter is Lutris. Imports refuse secrets and absolute paths, store only inert metadata and back up the library state. Local config files are discovered only when `ewt known-configs apply <id>` runs: `match.names`, `match.slugs` and `match.runners` are combined with AND logic, while entries inside each list are alternatives. Lutris settings support `wine_version`, `dxvk`, `vkd3d`, `fsync`, `esync` and `env`. Applying reuses the Lutris config bridge, so every matched file is previewed, backed up and confirmed before it changes. Use `ewt known-configs info <id>` for a read-only match summary and `ewt known-configs apply <id> --dry-run` to inspect the exact local diff.
 
 `ewt fixes suggest --prefix <id>` (or **Fixes → Suggest fixes for selection** in the GUI) offers advisory verbs and fixes based on the current game or prefix selection and local metadata. It never installs anything; use the existing verb and fix flows, which keep their dry-run and confirmation steps, to act on a suggestion.
 
@@ -599,6 +602,7 @@ src/elowinetool/
   launcher_config.py               read-only launcher config views
   config_bridge.py                 preview/backup/confirm config writes
   lutris_config.py                 Lutris config inspector/editor
+  known_configs.py                 path-free known config import/application
   prefixes.py                      prefix lifecycle
   prefix_fields.py                 prefix settings fields
   steam_config.py                  backed-up Steam Launch Options edits

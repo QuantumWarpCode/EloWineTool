@@ -22,7 +22,7 @@ from .fixes import (
     save_recipe,
     scan_fixes_dir,
 )
-from .config_bridge import preview_changes
+from .config_bridge import backup_file, preview_changes
 from .config_profiles import (
     create_profile,
     export_profile,
@@ -62,6 +62,16 @@ from .installer_metadata import (
     game_record_from_view,
     inspect_script,
     summarize_install_scripts,
+)
+from .known_configs import (
+    apply_known_config,
+    apply_preview,
+    build_changes,
+    describe_import,
+    describe_known_config,
+    import_known_config,
+    read_known_config,
+    resolve_targets,
 )
 from .launcher import build_game_command, describe_controller_handoff, launch, run_prefix_tool
 from .launcher_config import describe_view, views as launcher_config_views
@@ -651,6 +661,87 @@ def cmd_profiles(args: argparse.Namespace, ctx: Context) -> None:
             return
         result = import_profile(profile, ctx.store, ctx.paths)
         ctx.emit(result, f"Imported config profile from {args.source}")
+
+
+def cmd_known_configs(args: argparse.Namespace, ctx: Context) -> None:
+    """Import path-free known configs and apply them to local launcher configs."""
+    action = args.action
+    records = ctx.store.known_configs()
+    if action == "list":
+        ctx.emit(
+            records,
+            lambda: "\n".join(
+                f"{key}: {value.get('name')}" for key, value in records.items()
+            ) or "No known configs imported",
+        )
+        return
+    if action == "import":
+        config = read_known_config(Path(args.source))
+        preview = describe_import(config, ctx.store)
+        if args.dry_run:
+            ctx.emit({"preview": preview}, preview)
+            return
+        if not confirm_changes(args, preview):
+            return
+        result = import_known_config(config, ctx.store, ctx.paths)
+        ctx.emit(result, f"Imported known config {config['id']}")
+        return
+
+    config = ctx.store.get_known_config(args.id)
+    if not config:
+        raise EWTError(f"Unknown known config {args.id!r}")
+    if action == "info":
+        entries = resolve_targets(config)
+        matches = [describe_lutris_config(entry) for entry in entries]
+        preview = apply_preview(config, build_changes(config, entries))
+        ctx.emit(
+            {"config": config, "matches": matches, "preview": preview},
+            lambda: "\n".join([describe_known_config(config), f"matches: {len(matches)}", "", preview]),
+        )
+        return
+    if action == "remove":
+        preview = f"Remove imported known config {args.id}?\n{describe_known_config(config)}"
+        if args.dry_run:
+            ctx.emit({"preview": preview}, preview)
+            return
+        if not confirm_changes(args, preview):
+            return
+        backup = backup_file(ctx.paths.state_file)
+        ctx.store.remove_known_config(args.id)
+        ctx.emit(
+            {"removed": args.id, "backup": str(backup)},
+            f"Removed known config {args.id}; state backup: {backup.name}",
+        )
+        return
+
+    entries = resolve_targets(config)
+    changes = build_changes(config, entries)
+    matches = [describe_lutris_config(entry) for entry in entries]
+    preview = apply_preview(config, changes)
+    if args.dry_run:
+        ctx.emit(
+            {"config_id": config["id"], "matches": matches, "preview": preview},
+            preview,
+        )
+        return
+    if not any(change.changed for change in changes):
+        ctx.emit(
+            {"config_id": config["id"], "matches": matches, "changed": False},
+            "No known config changes to apply",
+        )
+        return
+    if not confirm_changes(args, preview):
+        return
+    report = apply_known_config(config, changes, confirm=lambda _: True)
+    ctx.emit(
+        {
+            "config_id": config["id"],
+            "matches": matches,
+            "backups": [str(path) for path in report.backups],
+            "updated": [str(path) for path in report.updated],
+        },
+        f"Applied known config {config['id']} to {len(report.updated)} local config(s)",
+    )
 
 
 # -- games ---------------------------------------------------------------
@@ -1416,6 +1507,19 @@ def build_parser() -> argparse.ArgumentParser:
     for p in (p_export_profile, p_import_profile):
         p.add_argument("--dry-run", action="store_true"); p.add_argument("--yes", action="store_true", help="confirm the previewed change")
 
+    known = sub.add_parser("known-configs", help="import and apply path-free known launcher configs")
+    known_sub = known.add_subparsers(dest="action", required=True)
+    known_sub.add_parser("list")
+    k_import = known_sub.add_parser("import"); k_import.add_argument("source")
+    k_import.add_argument("--dry-run", action="store_true")
+    k_import.add_argument("--yes", action="store_true", help="confirm the previewed import")
+    k_info = known_sub.add_parser("info"); k_info.add_argument("id")
+    for action in ("apply", "remove"):
+        parser_action = known_sub.add_parser(action)
+        parser_action.add_argument("id")
+        parser_action.add_argument("--dry-run", action="store_true")
+        parser_action.add_argument("--yes", action="store_true", help="confirm the previewed change")
+
     fixes = sub.add_parser("fixes", help="manage fix recipes")
     fixes_sub = fixes.add_subparsers(dest="action", required=True)
     f_scan = fixes_sub.add_parser("scan"); f_scan.add_argument("--force", action="store_true", help="rebuild curated recipes and reset their review state")
@@ -1569,6 +1673,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace, Context], None]] = {
     "drives": cmd_drives,
     "backup": cmd_backup,
     "profiles": cmd_profiles,
+    "known-configs": cmd_known_configs,
     "games": cmd_games,
     "launchers": cmd_launchers,
     "scripts": cmd_scripts,

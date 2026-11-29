@@ -24,6 +24,7 @@ from elowinetool.cli import (  # noqa: E402
     cmd_drives,
     cmd_runners,
     cmd_games,
+    cmd_known_configs,
     cmd_protontricks,
     cmd_lutris,
     cmd_prefixes,
@@ -110,6 +111,16 @@ from elowinetool.launcher import (  # noqa: E402
     describe_controller_handoff,
     expected_steam_launch_options,
     runner_env,
+)
+from elowinetool.known_configs import (  # noqa: E402
+    already_satisfied,
+    apply_known_config,
+    apply_preview,
+    build_changes,
+    describe_import,
+    import_known_config,
+    read_known_config,
+    resolve_targets,
 )
 from elowinetool.launcher_config import describe_view, views as launcher_config_views  # noqa: E402
 from elowinetool.steam_owned import (  # noqa: E402
@@ -3628,6 +3639,111 @@ class TestConfigProfiles(_Tier2Base):
         bad.write_text('{"format": "other", "version": 1}', encoding="utf-8")
         with self.assertRaises(EWTError):
             read_profile(bad)
+
+
+class TestKnownConfigs(_Tier2Base):
+    def _config_data(self) -> dict[str, Any]:
+        return {
+            "format": "elowinetool-known-config",
+            "version": 1,
+            "id": "lutris-ea-app-stable-proton",
+            "name": "EA App stable Proton",
+            "description": "Pins the shared EA App entries to a stable Proton build.",
+            "launcher": "lutris",
+            "match": {"names": ["EA App"], "slugs": ["ea-app"], "runners": ["wine"]},
+            "settings": {"wine_version": "GE-Proton11-14-x86_64"},
+            "notes": ["No local paths or secrets are stored here."],
+        }
+
+    def _write_source(self, config: dict[str, Any]) -> Path:
+        source = self.root / "known.json"
+        source.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        return source
+
+    def test_read_rejects_local_paths_and_secrets(self):
+        bad = self._config_data()
+        bad["notes"] = ["Installed in /home/someone/Games"]
+        with self.assertRaisesRegex(EWTError, "local path"):
+            read_known_config(self._write_source(bad))
+        bad = self._config_data()
+        bad["api_key"] = "nope"
+        with self.assertRaisesRegex(EWTError, "credential-like"):
+            read_known_config(self._write_source(bad))
+
+    def test_import_is_inert_idempotent_and_backed_up(self):
+        config = read_known_config(self._write_source(self._config_data()))
+        self.assertIn("new local record", describe_import(config, self.store))
+        result = import_known_config(config, self.store, self.paths)
+        self.assertTrue(result["imported"])
+        self.assertIn("lutris-ea-app-stable-proton", self.store.known_configs())
+        self.assertNotIn("config_file", json.dumps(self.store.known_configs()))
+        backups = list(self.paths.data.glob("**/*ewt-*.bak"))
+        self.assertTrue(backups)
+        again = import_known_config(config, self.store, self.paths)
+        self.assertEqual(again["reason"], "already-imported")
+
+    def test_apply_resolves_local_matches_and_backs_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            config_dir = home / ".local/share/lutris/games"
+            config_dir.mkdir(parents=True)
+            config_file = config_dir / "ea-app.yml"
+            config_file.write_text(
+                "runner: wine\n"
+                "game_slug: ea-app\n"
+                "name: EA App\n"
+                "game:\n"
+                "  name: EA App\n"
+                "  exe: EALauncher.exe\n"
+                "wine:\n"
+                "  version: GE-Proton11-15-x86_64\n",
+                encoding="utf-8",
+            )
+            config = read_known_config(self._write_source(self._config_data()))
+            with patch.dict(os.environ, {"HOME": str(home)}):
+                clear_launcher_caches()
+                entries = list_lutris_configs()
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(len(resolve_targets(config, entries)), 1)
+                changes = build_changes(config, entries)
+                preview = apply_preview(config, changes)
+                self.assertIn("-  version: GE-Proton11-15-x86_64", preview)
+                self.assertIn("+  version: GE-Proton11-14-x86_64", preview)
+                report = apply_known_config(config, changes, confirm=lambda _: True)
+                self.assertEqual(report.updated, [config_file])
+                self.assertEqual(len(report.backups), 1)
+                self.assertIn("GE-Proton11-14-x86_64", config_file.read_text(encoding="utf-8"))
+                clear_launcher_caches()
+                fresh = list_lutris_configs()
+                self.assertTrue(already_satisfied(fresh[0], config))
+                self.assertEqual(build_changes(config, fresh), [])
+
+    def test_cli_info_and_dry_run_are_read_only(self):
+        config = read_known_config(self._write_source(self._config_data()))
+        self.assertTrue(import_known_config(config, self.store, self.paths)["imported"])
+        emitted: list[dict[str, Any]] = []
+        ctx = SimpleNamespace(
+            store=self.store,
+            paths=self.paths,
+            emit=lambda data, _text: emitted.append(data),
+        )
+        config_id = config["id"]
+        before = {
+            item: item.stat().st_mtime_ns
+            for item in self.paths.data.rglob("*") if item.is_file()
+        }
+        with patch("elowinetool.known_configs.lutris_config.list_configs", return_value=[]):
+            cmd_known_configs(SimpleNamespace(action="info", id=config_id), ctx)
+            cmd_known_configs(
+                SimpleNamespace(action="apply", id=config_id, dry_run=True, yes=False), ctx
+            )
+        after = {
+            item: item.stat().st_mtime_ns
+            for item in self.paths.data.rglob("*") if item.is_file()
+        }
+        self.assertEqual(before, after)
+        self.assertEqual(emitted[0]["config"]["id"], config_id)
+        self.assertIn("No configuration changes", emitted[1]["preview"])
 
 
 class TestDependencySuggestions(_Tier2Base):

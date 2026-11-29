@@ -23,6 +23,7 @@ class Store:
             "applications": data.get("applications", []) or [],
             "verb_sets": data.get("verb_sets", {}) or {},
             "templates": data.get("templates", {}) or {},
+            "known_configs": data.get("known_configs", {}) or {},
             "created_at": data.get("created_at") or now_iso(),
             "updated_at": data.get("updated_at"),
         }
@@ -204,6 +205,26 @@ class Store:
 
     def remove_template(self, template_id: str) -> None:
         self.templates().pop(template_id, None)
+        self._maybe_save()
+
+    # -- imported known configs -----------------------------------------
+    def known_configs(self) -> dict[str, dict[str, Any]]:
+        return self.data["known_configs"]
+
+    def get_known_config(self, config_id: str) -> dict[str, Any] | None:
+        return self.known_configs().get(config_id)
+
+    def add_known_config(self, record: dict[str, Any]) -> str:
+        configs = self.known_configs()
+        base = str(record.get("id") or slugify(record["name"]))
+        config_id = self.unique_id(base, configs)
+        record["id"] = config_id
+        configs[config_id] = record
+        self._maybe_save()
+        return config_id
+
+    def remove_known_config(self, config_id: str) -> None:
+        self.known_configs().pop(config_id, None)
         self._maybe_save()
 
     @staticmethod
