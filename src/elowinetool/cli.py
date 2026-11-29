@@ -77,6 +77,7 @@ from .known_configs import (
 from .launcher import build_game_command, describe_controller_handoff, launch, run_prefix_tool
 from .launcher_config import describe_view, views as launcher_config_views
 from .launchers import LAUNCHERS, detect_launchers, import_launchers
+from .steam_dependencies import discover as discover_steam_dependencies
 from .lutris_config import (
     apply_config as apply_lutris_config,
     describe as describe_lutris_config,
@@ -136,6 +137,7 @@ from .utils import (
     EWTError,
     expand,
     format_table,
+    is_library_game,
     now_iso,
     slugify,
     steam_is_running,
@@ -752,7 +754,10 @@ def cmd_known_configs(args: argparse.Namespace, ctx: Context) -> None:
 def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
     action = args.action
     if action == "list":
-        games = list(ctx.store.games().values())
+        games = [
+            game for game in ctx.store.games().values()
+            if is_library_game(game)
+        ]
         if getattr(args, "installed_only", False):
             games = [game for game in games if is_game_installed(game)]
         ctx.emit(games, lambda: format_table(
@@ -878,7 +883,10 @@ def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
         if args.all and args.id:
             raise EWTError("Use either a game ID or --all, not both")
         if args.all:
-            games = list(ctx.store.games().values())
+            games = [
+                game for game in ctx.store.games().values()
+                if is_library_game(game)
+            ]
         elif args.id:
             games = [_game_by_id(ctx, args.id)]
         else:
@@ -977,6 +985,21 @@ def cmd_minecraft(args: argparse.Namespace, ctx: Context) -> None:
                 for entry in entries
             ],
         ),
+    )
+
+
+def cmd_steam_dependencies(args: argparse.Namespace, ctx: Context) -> None:
+    """List Steam tools/runtimes/redistributables without changing them."""
+    entries = discover_steam_dependencies()
+    ctx.emit(
+        [entry.to_dict() for entry in entries],
+        lambda: format_table(
+            ["APP ID", "NAME", "TYPE", "STATUS", "INSTALL PATH"],
+            [
+                (entry.appid, entry.name, entry.kind, entry.status, str(entry.path))
+                for entry in entries
+            ],
+        ) if entries else "No Steam dependency apps found",
     )
 
 
@@ -1599,6 +1622,11 @@ def build_parser() -> argparse.ArgumentParser:
     config_sub.add_parser("paths")
     config_sub.add_parser("edit")
 
+    sub.add_parser(
+        "steam-dependencies",
+        help="list read-only Steam tools, runtimes and redistributables",
+    )
+
     launchers = sub.add_parser("launchers", help="list installed launcher apps")
     launchers_sub = launchers.add_subparsers(dest="action", required=True)
     launchers_sub.add_parser("list")
@@ -1683,6 +1711,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace, Context], None]] = {
     "profiles": cmd_profiles,
     "known-configs": cmd_known_configs,
     "games": cmd_games,
+    "steam-dependencies": cmd_steam_dependencies,
     "launchers": cmd_launchers,
     "scripts": cmd_scripts,
     "verbs": cmd_verbs,

@@ -484,17 +484,41 @@ def appmanifests(libraries: Sequence[Path]) -> Iterable[Path]:
             yield from sorted(steamapps.glob("appmanifest_*.acf"))
 
 
-def is_tool_app(name: str, appid: str) -> bool:
-    lower = name.lower()
-    if appid in {"1161040", "1826330", "3029110", "3056000"}:
-        return True  # Lepton and anti-cheat runtimes are runners, not games.
-    return (
-        lower.startswith("proton")
-        or "steam linux runtime" in lower
+STEAM_RUNTIME_APPIDS = {"1161040", "1826330", "3029110", "3056000"}
+STEAM_REDISTRIBUTABLE_APPIDS = {"228980"}
+
+
+def steam_tool_kind(name: str, appid: str) -> str:
+    """Classify a Steam app that supports games but is not itself a game."""
+    lower = str(name).strip().lower()
+    appid = str(appid).strip()
+    if appid in STEAM_REDISTRIBUTABLE_APPIDS or "redistributable" in lower:
+        return "Redistributable"
+    if appid in STEAM_RUNTIME_APPIDS:
+        return "Runtime"  # Lepton and anti-cheat runtimes are runners, not games.
+    if lower.startswith("proton"):
+        return "Proton"
+    if (
+        "steam linux runtime" in lower
         or "legacy steam runtime" in lower
         or lower.startswith("steamvr")
-        or "steam controller" in lower
-        or lower in {"steam.dll", "steamworks", "steam client"}
+    ):
+        return "Runtime"
+    if "steam controller" in lower:
+        return "Controller"
+    if lower in {"steam.dll", "steamworks", "steam client"}:
+        return "Client tool"
+    return ""
+
+
+def is_tool_app(name: str, appid: str) -> bool:
+    return bool(steam_tool_kind(name, appid))
+
+
+def is_library_game(game: dict[str, Any]) -> bool:
+    """Hide Steam dependency records that older imports may have saved as games."""
+    return not is_tool_app(
+        str(game.get("name") or ""), str(game.get("steam_appid") or "")
     )
 
 

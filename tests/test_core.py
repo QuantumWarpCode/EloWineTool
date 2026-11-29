@@ -31,6 +31,7 @@ from elowinetool.cli import (  # noqa: E402
     cmd_profiles,
     cmd_programs,
     cmd_scripts,
+    cmd_steam_dependencies,
 )
 from elowinetool.config_bridge import FileChange, apply_changes, preview_changes  # noqa: E402
 from elowinetool.config_profiles import (  # noqa: E402
@@ -93,11 +94,13 @@ from elowinetool.games import (  # noqa: E402
 )
 try:  # PyGObject is GUI-only; the CLI test suite must run without it.
     from elowinetool.gui import (  # noqa: E402
+        App as GuiApp,
         GAME_FIELD_HELP,
         HELP,
         game_row,
     )
 except ImportError as exc:  # pragma: no cover - depends on the host
+    GuiApp = None  # type: ignore[assignment]
     game_row = None  # type: ignore[assignment]
     HELP = {}  # type: ignore[assignment]
     GAME_FIELD_HELP = {}  # type: ignore[assignment]
@@ -121,6 +124,10 @@ from elowinetool.known_configs import (  # noqa: E402
     resolve_targets,
 )
 from elowinetool.launcher_config import describe_view, views as launcher_config_views  # noqa: E402
+from elowinetool.steam_dependencies import (  # noqa: E402
+    SteamDependency,
+    discover as discover_steam_dependencies,
+)
 from elowinetool.steam_owned import (  # noqa: E402
     OwnedGame,
     apply_owned_plan,
@@ -229,8 +236,11 @@ from elowinetool.utils import (  # noqa: E402
     parse_vdf,
     read_json,
     set_steam_launch_options,
+    is_library_game,
+    is_tool_app,
     slugify,
     steam_launch_options,
+    steam_tool_kind,
 )
 from elowinetool.winetricks import (  # noqa: E402
     describe_apply as describe_verb_apply,
@@ -257,6 +267,22 @@ class TestUtils(unittest.TestCase):
             data = parse_vdf(file)
             self.assertEqual(data["root"]["0"]["appid"], "123")
             self.assertEqual(data["root"]["0"]["name"], "Game")
+
+    def test_steam_tool_classification(self):
+        self.assertEqual(
+            steam_tool_kind("Steamworks Common Redistributables", "228980"),
+            "Redistributable",
+        )
+        self.assertEqual(steam_tool_kind("Game", "228980"), "Redistributable")
+        self.assertEqual(steam_tool_kind("Steam Linux Runtime 3.0 (sniper)", "123"), "Runtime")
+        self.assertEqual(steam_tool_kind("Proton Experimental", "123"), "Proton")
+        self.assertEqual(steam_tool_kind("Yume Nikki", "650700"), "")
+        self.assertTrue(is_tool_app("Steamworks Common Redistributables", "228980"))
+        self.assertFalse(is_tool_app("Yume Nikki", "650700"))
+        self.assertFalse(is_library_game({
+            "name": "Steamworks Common Redistributables", "steam_appid": "228980",
+        }))
+        self.assertTrue(is_library_game({"name": "Yume Nikki", "steam_appid": "650700"}))
 
     def test_steam_launch_options_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1351,6 +1377,88 @@ class TestGuiHelp(unittest.TestCase):
         self.assertFalse(fields.difference(GAME_FIELD_HELP))
 
 
+@unittest.skipIf(GuiApp is None, f"PyGObject unavailable: {GUI_IMPORT_ERROR}")
+class TestGuiImportRefresh(unittest.TestCase):
+    def test_installed_steam_import_refreshes_all_affected_views(self):
+        refreshes: list[Any] = []
+
+        class FakeApp:
+            ctx = SimpleNamespace(store=object(), settings=object(), runners=object())
+            GLib = SimpleNamespace(idle_add=refreshes.append)
+            refresh_games = Mock(name="refresh_games")
+            refresh_home = Mock(name="refresh_home")
+            refresh_dependencies = Mock(name="refresh_dependencies")
+
+            def log(self, message):
+                return None
+
+            def async_task(self, func, done=None):
+                result = func()
+                if done:
+                    done(result)
+
+        app = FakeApp()
+        with patch("elowinetool.gui.import_steam", return_value=(2, 1)) as importer:
+            GuiApp.on_import_steam(app)
+        importer.assert_called_once_with(app.ctx.store, app.ctx.settings, app.ctx.runners)
+        self.assertEqual(
+            refreshes,
+            [app.refresh_games, app.refresh_home, app.refresh_dependencies],
+        )
+
+    def test_refresh_dependencies_populates_read_only_store(self):
+        entry = SteamDependency(
+            appid="228980", name="Steamworks Common Redistributables",
+            kind="Redistributable", path=Path("/steamapps/common/Steamworks Common Redistributables"),
+        )
+        store = Mock()
+        app = SimpleNamespace(
+            dependencies=[], dependencies_store=store,
+            async_task=lambda func, done=None: done(func()) if done else func(),
+        )
+        with patch("elowinetool.gui.discover_steam_dependencies", return_value=[entry]):
+            GuiApp.refresh_dependencies(app)
+        store.clear.assert_called_once_with()
+        self.assertEqual(app.dependencies, [entry])
+        store.append.assert_called_once_with([
+            f"228980|{entry.path}", "228980", entry.name, "Redistributable",
+            entry.status, str(entry.path),
+        ])
+
+    def test_gui_views_hide_existing_dependency_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = Paths(Path(tmp) / "config", Path(tmp) / "data")
+            games = {
+                "game": make_game("Game", runner_id="proton-test", steam_appid="650700"),
+                "dependency": make_game(
+                    "Steamworks Common Redistributables", runner_id="steam-client",
+                    steam_appid="228980",
+                ),
+            }
+            games_store = Mock()
+            home_store = Mock()
+            app = SimpleNamespace(
+                ctx=SimpleNamespace(
+                    store=SimpleNamespace(games=lambda: games),
+                    paths=paths,
+                    runners=[],
+                ),
+                games_store=games_store,
+                home_store=home_store,
+                games_installed_filter=Mock(get_active=lambda: False),
+                home_installed_filter=Mock(get_active=lambda: False),
+                home_placeholder=object(),
+                _cover_pixbuf=lambda _path: None,
+                async_task=lambda _func, _done=None: None,
+            )
+            GuiApp.refresh_games(app)
+            games_store.append.assert_called_once()
+            self.assertEqual(games_store.append.call_args.args[0][1], "Game")
+            GuiApp.refresh_home(app)
+            home_store.append.assert_called_once()
+            self.assertEqual(home_store.append.call_args.args[0][1], "Game")
+
+
 class TestRunnerFlavors(unittest.TestCase):
     def test_wine_flavor_detection(self):
         discovery = Discovery(None, None)  # _wine_flavor is a pure helper
@@ -1743,6 +1851,121 @@ class TestLauncherImports(unittest.TestCase):
             )
             self.assertEqual(argv, [str(lutris), "lutris:rungameid/2"])
 
+    def test_lutris_games_sharing_one_launcher_are_all_imported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            configs_dir = home / ".local/share/lutris/games"
+            configs_dir.mkdir(parents=True)
+            game_dir = home / "Games/ea-app"
+            exe = game_dir / "drive_c/EA Desktop/EALauncher.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"exe")
+
+            connection = sqlite3.connect(home / ".local/share/lutris/pga.db")
+            try:
+                connection.execute(
+                    "CREATE TABLE games (id INTEGER, name TEXT, slug TEXT, runner TEXT, "
+                    "directory TEXT, executable TEXT, configpath TEXT, service_id TEXT, "
+                    "installed INTEGER)"
+                )
+                connection.executemany(
+                    "INSERT INTO games VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (2, "Need for Speed Unbound", "ea-app", "wine", str(game_dir), "", "unbound-2", None, 1),
+                        (3, "Need for Speed Hot Pursuit", "hot-pursuit", "wine", str(game_dir), "", "hot-pursuit-3", None, 1),
+                    ],
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            for stem, name in (
+                ("unbound-2", "Need for Speed Unbound"),
+                ("hot-pursuit-3", "Need for Speed Hot Pursuit"),
+            ):
+                (configs_dir / f"{stem}.yml").write_text(
+                    f'name: "{name}"\ngame_slug: {stem}\n'
+                    "game:\n"
+                    "  exe: drive_c/EA Desktop/EALauncher.exe\n"
+                    f"  prefix: {game_dir}\n",
+                    encoding="utf-8",
+                )
+            lutris = root / "lutris"
+            lutris.write_text("#!/bin/sh\n", encoding="utf-8")
+            runners = [
+                Runner(id="wine-system", name="Wine", type="wine", binary=Path("/usr/bin/wine")),
+            ]
+            store = Store(Paths(root / "config", root / "data"))
+            with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                "elowinetool.launchers.shutil.which", return_value=str(lutris)
+            ):
+                counts = import_launchers(store, runners, ["lutris"])
+
+            self.assertEqual(counts["lutris"], 2)
+            self.assertEqual(
+                sorted(game["name"] for game in store.games().values()),
+                ["Need for Speed Hot Pursuit", "Need for Speed Unbound"],
+            )
+            self.assertEqual(
+                sorted(game["source_ref"] for game in store.games().values()),
+                ["lutris:rungameid/2", "lutris:rungameid/3"],
+            )
+
+    def test_lutris_service_game_without_exe_is_imported_by_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            configs_dir = home / ".local/share/lutris/games"
+            configs_dir.mkdir(parents=True)
+            connection = sqlite3.connect(home / ".local/share/lutris/pga.db")
+            try:
+                connection.execute(
+                    "CREATE TABLE games (id INTEGER, name TEXT, slug TEXT, runner TEXT, "
+                    "directory TEXT, executable TEXT, configpath TEXT, service_id TEXT, "
+                    "installed INTEGER)"
+                )
+                connection.execute(
+                    "INSERT INTO games VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        4, "Need for Speed Most Wanted", "need-for-speed-most-wanted",
+                        "wine", "", None, "need-for-speed-most-wanted-1795982290",
+                        "71530", 1,
+                    ),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            (configs_dir / "need-for-speed-most-wanted-1795982290.yml").write_text(
+                'name: "Need for Speed™ Most Wanted"\n'
+                "game_slug: need-for-speed-most-wanted\n"
+                "service: ea_app\n"
+                "service_id: '71530'\n"
+                "wine:\n"
+                "  version: GE-Proton11-14-x86_64\n",
+                encoding="utf-8",
+            )
+            lutris = root / "lutris"
+            lutris.write_text("#!/bin/sh\n", encoding="utf-8")
+            runners = [
+                Runner(id="wine-system", name="Wine", type="wine", binary=Path("/usr/bin/wine")),
+            ]
+            store = Store(Paths(root / "config", root / "data"))
+            with patch.dict(os.environ, {"HOME": str(home)}), patch(
+                "elowinetool.launchers.shutil.which", return_value=str(lutris)
+            ):
+                counts = import_launchers(store, runners, ["lutris"])
+
+            self.assertEqual(counts["lutris"], 1)
+            game = next(iter(store.games().values()))
+            self.assertEqual(game["name"], "Need for Speed Most Wanted")
+            self.assertIsNone(game.get("exe"))
+            self.assertEqual(game["source_ref"], "lutris:rungameid/4")
+            self.assertEqual(game["launch_command"], [str(lutris), "lutris:rungameid/4"])
+            argv, _, _ = build_game_command(
+                game, runners[0], None, Settings(Paths(root / "c", root / "d")), {}
+            )
+            self.assertEqual(argv, [str(lutris), "lutris:rungameid/4"])
 
     def test_bottles_import_does_not_create_unused_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1898,6 +2121,92 @@ class TestSteamImport(unittest.TestCase):
             game = next(iter(store.games().values()))
             self.assertEqual(game["runner_id"], "steam-client")
             self.assertIsNone(game.get("exe"))
+
+
+class TestSteamDependencies(unittest.TestCase):
+    @staticmethod
+    def _write_manifest(steam: Path, appid: str, name: str, installdir: str) -> None:
+        steamapps = steam / "steamapps"
+        steamapps.mkdir(parents=True, exist_ok=True)
+        (steamapps / f"appmanifest_{appid}.acf").write_text(
+            '"AppState"\n{\n'
+            f'\t"appid"\t\t"{appid}"\n'
+            f'\t"name"\t\t"{name}"\n'
+            f'\t"installdir"\t\t"{installdir}"\n'
+            "}\n",
+            encoding="utf-8",
+        )
+
+    def test_steam_import_keeps_redistributables_out_of_games(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steam = Path(tmp) / "steam"
+            common = steam / "steamapps/common/Game"
+            common.mkdir(parents=True)
+            (common / "Game.exe").write_bytes(b"exe")
+            self._write_manifest(steam, "650700", "Game", "Game")
+            self._write_manifest(
+                steam, "228980", "Steamworks Common Redistributables",
+                "Steamworks Common Redistributables",
+            )
+            paths = Paths(Path(tmp) / "config", Path(tmp) / "data")
+            store = Store(paths)
+            runners = [
+                Runner(id="steam-client", name="Steam", type="steam", binary=Path("/usr/bin/steam")),
+                Runner(id="proton-test", name="Proton", type="proton", binary=Path("/proton")),
+            ]
+            with patch("elowinetool.games.steam_libraries", return_value=[steam]):
+                created, updated = import_steam(store, Settings(paths), runners)
+            self.assertEqual((created, updated), (1, 0))
+            self.assertEqual(
+                [game["steam_appid"] for game in store.games().values()],
+                ["650700"],
+            )
+
+    def test_discover_returns_read_only_dependency_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steam = Path(tmp) / "steam"
+            installdir = "Steamworks Common Redistributables"
+            (steam / "steamapps/common" / installdir).mkdir(parents=True)
+            self._write_manifest(steam, "228980", installdir, installdir)
+            self._write_manifest(steam, "650700", "Game", "Game")
+            with patch("elowinetool.steam_dependencies.steam_libraries", return_value=[steam]):
+                entries = discover_steam_dependencies()
+            self.assertEqual(len(entries), 1)
+            entry = entries[0]
+            self.assertEqual(entry.appid, "228980")
+            self.assertEqual(entry.kind, "Redistributable")
+            self.assertEqual(entry.status, "Installed")
+            self.assertEqual(
+                entry.to_dict()["path"], str(steam / "steamapps/common" / installdir),
+            )
+
+    def test_existing_dependency_record_is_hidden_from_cli_game_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = Paths(Path(tmp) / "config", Path(tmp) / "data")
+            store = Store(paths)
+            store.add_game(make_game(
+                "Game", runner_id="proton-test", steam_appid="650700",
+            ))
+            store.add_game(make_game(
+                "Steamworks Common Redistributables", runner_id="steam-client",
+                steam_appid="228980",
+            ))
+            emitted: list[Any] = []
+            ctx = SimpleNamespace(store=store, emit=lambda data, _text: emitted.append(data))
+            cmd_games(SimpleNamespace(action="list", installed_only=False), ctx)
+            self.assertEqual([game["name"] for game in emitted[-1]], ["Game"])
+
+    def test_cli_lists_dependencies_without_writing(self):
+        entry = SteamDependency(
+            appid="228980", name="Steamworks Common Redistributables",
+            kind="Redistributable", path=Path("/steamapps/common/Steamworks Common Redistributables"),
+        )
+        emitted: list[Any] = []
+        ctx = SimpleNamespace(emit=lambda data, _text: emitted.append(data))
+        with patch("elowinetool.cli.discover_steam_dependencies", return_value=[entry]):
+            cmd_steam_dependencies(SimpleNamespace(), ctx)
+        self.assertEqual(emitted[0][0]["appid"], "228980")
+        self.assertEqual(emitted[0][0]["kind"], "Redistributable")
 
 
 class TestSteamOwnedMetadata(unittest.TestCase):
@@ -4317,6 +4626,8 @@ class TestNewCliCommands(unittest.TestCase):
         self.assertTrue(args.yes)
         args = parser.parse_args(["launchers", "config", "--launcher", "lutris"])
         self.assertEqual(args.launchers, ["lutris"])
+        args = parser.parse_args(["steam-dependencies"])
+        self.assertEqual(args.command, "steam-dependencies")
 
     def test_parser_accepts_protontricks_commands(self):
         parser = build_parser()

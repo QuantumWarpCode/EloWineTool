@@ -58,6 +58,7 @@ from .lutris_config import (
 )
 from .minecraft import import_minecraft
 from .models import PREFIX_TYPES, PROTON_TYPES, Runner
+from .steam_dependencies import SteamDependency, discover as discover_steam_dependencies
 from .performance_profiles import (
     SYNC_MODES,
     apply_profile as apply_performance_profile,
@@ -107,6 +108,7 @@ from .updater import UpdatePackage, UpdateResult, download_update, install_updat
 from .utils import (
     EWTError,
     describe_command,
+    is_library_game,
     now_iso,
     steam_is_running,
     steam_launch_options,
@@ -129,6 +131,11 @@ HELP: dict[str, str] = {
         "change files owned by Steam or other launchers."
     ),
     "steam_import": "Read installed Steam app manifests and add their games to the library.",
+    "steam_dependencies": (
+        "Read-only list of Steam tools, runtimes and redistributables found in installed "
+        "app manifests. These apps support games but are not game records."
+    ),
+    "refresh_dependencies": "Scan local Steam manifests again; this does not change Steam files.",
     "steam_owned_import": (
         "Read the full owned-game list from Steam with a browser-created Web API key. "
         "Creates inert metadata records for games that are not installed."
@@ -406,6 +413,7 @@ class App:
 
         self._build_home_tab()
         self._build_games_tab()
+        self._build_dependencies_tab()
         self._build_launchers_tab()
         self._build_runners_tab()
         self._build_prefixes_tab()
@@ -620,6 +628,7 @@ class App:
     def refresh_all(self) -> None:
         self.refresh_home()
         self.refresh_games()
+        self.refresh_dependencies()
         self.refresh_launchers()
         self.refresh_runners()
         self.refresh_prefixes()
@@ -693,6 +702,8 @@ class App:
         pending: list[dict[str, Any]] = []
         installed_only = self.home_installed_filter.get_active()
         for game in self.ctx.store.games().values():
+            if not is_library_game(game):
+                continue
             if installed_only and not is_game_installed(game):
                 continue
             path = cover_path(game, self.ctx.paths)
@@ -830,6 +841,8 @@ class App:
         self.games_store.clear()
         installed_only = self.games_installed_filter.get_active()
         for game in self.ctx.store.games().values():
+            if not is_library_game(game):
+                continue
             if installed_only and not is_game_installed(game):
                 continue
             runner = next((r for r in self.ctx.runners if r.id == game.get("runner_id")), None)
@@ -855,6 +868,76 @@ class App:
         page = self.notebook.page_num(self.games_tab)
         if page >= 0:
             self.notebook.set_current_page(page)
+
+    # -- Dependencies ---------------------------------------------------
+    def _build_dependencies_tab(self) -> None:
+        Gtk = self.Gtk
+        self.dependencies: list[SteamDependency] = []
+        self.dependencies_store, dependencies_view = self.make_tree(
+            ["Key", "App ID", "Name", "Type", "Status", "Install path"],
+            [str, str, str, str, str, str],
+        )
+        dependencies_view.get_column(0).set_visible(False)
+        dependencies_view.connect("row-activated", lambda *_: self.on_dependency_info(None))
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(dependencies_view)
+        self.dependencies_view = dependencies_view
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_border_width(8)
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for label, callback, tooltip in (
+            ("Refresh dependencies", self.on_refresh_dependencies, HELP["refresh_dependencies"]),
+            ("Dependency details", self.on_dependency_info, "Show read-only details for the selected dependency"),
+        ):
+            toolbar.pack_start(self.button(label, callback, tooltip), False, False, 0)
+        box.pack_start(toolbar, False, False, 0)
+        box.pack_start(self.hint(HELP["steam_dependencies"]), False, False, 0)
+        box.pack_start(scrolled, True, True, 0)
+        self.notebook.append_page(box, Gtk.Label(label="Dependencies"))
+
+    def refresh_dependencies(self) -> None:
+        def task() -> list[SteamDependency]:
+            return discover_steam_dependencies()
+
+        def done(entries: list[SteamDependency] | None) -> None:
+            self.dependencies = entries or []
+            self.dependencies_store.clear()
+            for entry in self.dependencies:
+                self.dependencies_store.append([
+                    f"{entry.appid}|{entry.path}", entry.appid, entry.name,
+                    entry.kind, entry.status, str(entry.path),
+                ])
+
+        self.async_task(task, done)
+
+    def on_refresh_dependencies(self, _widget: Any = None) -> None:
+        self.log("Steam dependency scan complete")
+        self.refresh_dependencies()
+
+    def _selected_dependency(self) -> SteamDependency | None:
+        row = self.selected(self.dependencies_view)
+        if not row:
+            return None
+        key = str(row[0])
+        return next(
+            (entry for entry in self.dependencies if f"{entry.appid}|{entry.path}" == key),
+            None,
+        )
+
+    def on_dependency_info(self, _widget: Any = None) -> None:
+        entry = self._selected_dependency()
+        if not entry:
+            return
+        self.show_info("\n".join([
+            f"Name: {entry.name}",
+            f"App ID: {entry.appid}",
+            f"Type: {entry.kind}",
+            f"Status: {entry.status}",
+            f"Install path: {entry.path}",
+            "",
+            "Read-only dependency metadata. It is not a game and cannot be launched here.",
+        ]))
 
     def _game_dialog(self, game: dict[str, Any] | None = None) -> Any:
         Gtk = self.Gtk
@@ -1277,13 +1360,18 @@ class App:
             self._create_desktop_entries([game])
 
     def on_desktop_entries_all(self, _widget: Any = None) -> None:
-        self._create_desktop_entries(list(self.ctx.store.games().values()))
+        self._create_desktop_entries([
+            game for game in self.ctx.store.games().values()
+            if is_library_game(game)
+        ])
 
     def on_import_steam(self, _widget: Any = None) -> None:
         def task() -> None:
             created, updated = import_steam(self.ctx.store, self.ctx.settings, self.ctx.runners)
             self.log(f"Steam import: {created} new, {updated} updated")
             self.GLib.idle_add(self.refresh_games)
+            self.GLib.idle_add(self.refresh_home)
+            self.GLib.idle_add(self.refresh_dependencies)
 
         self.async_task(task)
 
@@ -1360,6 +1448,7 @@ class App:
             self.log(f"Steam owned metadata: {created} added, {updated} updated")
             self.refresh_home()
             self.refresh_games()
+            self.refresh_dependencies()
 
         self.async_task(task, done)
 
@@ -3319,7 +3408,10 @@ class App:
             False, False, 0,
         )
         content.add(grid)
-        games = [("", "(none)")] + [(g["id"], g["name"]) for g in self.ctx.store.games().values()]
+        games = [("", "(none)")] + [
+            (g["id"], g["name"]) for g in self.ctx.store.games().values()
+            if is_library_game(g)
+        ]
         prefixes = [("", "(none)")] + [(p["id"], p["name"]) for p in self.ctx.store.prefixes().values()]
         game_combo = self.choice_combo(games)
         prefix_combo = self.choice_combo(prefixes)
@@ -3552,7 +3644,8 @@ class App:
             return
         games = [
             game for game in self.ctx.store.games().values()
-            if str(game.get("steam_appid") or "") not in {"", "0"}
+            if is_library_game(game)
+            and str(game.get("steam_appid") or "") not in {"", "0"}
         ]
         if not games:
             self.show_info("No library game has a Steam app ID.")
@@ -3620,6 +3713,8 @@ class App:
             current = steam_launch_options()
             mapping: dict[str, str] = {}
             for game in self.ctx.store.games().values():
+                if not is_library_game(game):
+                    continue
                 appid = str(game.get("steam_appid") or "")
                 if not appid or appid == "0":
                     continue

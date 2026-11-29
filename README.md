@@ -179,7 +179,7 @@ ewt --json games list
 | Prefix EXE | `ewt prefixes run <prefix-id> /path/game.exe --args=--windowed --dry-run`, `ewt prefixes run <prefix-id> /path/game.exe --no-wait`, `ewt prefixes shortcut <prefix-id> /path/game.exe --name "My Game"` |
 | Games | `ewt games list`, `ewt games add "My Game" --exe /path/game.exe --runner wine-system`, `ewt games edit <id> protontricks=true`, `ewt games edit <id> 'controller={"backend":"steam-input","notes":"Use community profile"}'`, `ewt games controller <id>`, `ewt games info <id>`, `ewt games remove <id>` |
 | Protontricks | `ewt protontricks verbs <game-id> d3dx9 vcrun2022 --dry-run`, `ewt protontricks verbs <game-id> --set <set-id> --yes`, `ewt protontricks launch <game-id> --dry-run`, `ewt protontricks launch <game-id> --exe /path/game.exe --yes` |
-| Import/scan | `ewt games import-steam`, `ewt games import-steam-owned`, `ewt games list --installed-only`, `ewt games import-launchers`, `ewt games import-minecraft`, `ewt games import-roms ~/ROMs`, `ewt games import-apks ~/Downloads`, `ewt games scan ~/Games/Wine` |
+| Import/scan | `ewt games import-steam`, `ewt games import-steam-owned`, `ewt games list --installed-only`, `ewt games import-launchers`, `ewt games import-minecraft`, `ewt games import-roms ~/ROMs`, `ewt games import-apks ~/Downloads`, `ewt games scan ~/Games/Wine`, `ewt steam-dependencies` |
 | Launch | `ewt games launch <id> --dry-run`, `ewt games launch <id>`, `ewt games launch <id> --no-wait`, `ewt games desktop <id> --dry-run`, `ewt games desktop <id> --yes`, `ewt games desktop --all --dry-run`, `ewt games desktop --all --yes` |
 | Steam options | `ewt games steam-launch-options <id>`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%' --dry-run`, `ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%' --yes` |
 | Lutris config | `ewt lutris list`, `ewt lutris info <id>`, `ewt lutris edit <id> dxvk=false --dry-run`, `ewt lutris edit <id> wine_version=GE-Proton --yes` |
@@ -205,7 +205,8 @@ Writes through the config bridge — Steam Launch Options and compatibility mapp
 `ewt gui` opens these tabs:
 
 - **Home** — cover grid with **Launch selected** and **Edit selected** toolbar actions; double-click a cover to launch, or right-click it for the same two actions. **Show only installed** is checked by default, is shared with the Games tab, and has a tooltip explaining that it hides not-installed metadata records.
-- **Games** — **Add**, **Edit selected**, **Launch selected**, **Create desktop entry** and **Remove selected** act on the selected game; **Create desktop entries** previews and creates missing entries for the whole library. Both actions skip entries already provided by the source launcher; stale EloWineTool entries are backed up and refreshed to use an absolute command. The **Import games** menu contains every importer, including **Import owned Steam games...**, which opens a browser-assisted Web API key prompt and previews changes before saving metadata. **Show only installed** mirrors the Home filter; the **Status** column marks not-installed entries. The edit dialog shows only settings relevant to the runner and handoff, with tooltips on Steam app IDs, launch commands, UMU IDs, wrappers, Waydroid/Lepton fields, environment lines and controller notes. Hidden fields keep their stored values.
+- **Games** — **Add**, **Edit selected**, **Launch selected**, **Create desktop entry** and **Remove selected** act on the selected game; **Create desktop entries** previews and creates missing entries for the whole library. Both actions skip entries already provided by the source launcher; stale EloWineTool entries are backed up and refreshed to use an absolute command. The **Import games** menu contains every importer, including **Import owned Steam games...**, which opens a browser-assisted Web API key prompt and previews changes before saving metadata. **Show only installed** mirrors the Home filter; the **Status** column marks not-installed entries. The edit dialog shows only settings relevant to the runner and handoff, with tooltips on Steam app IDs, launch commands, UMU IDs, wrappers, Waydroid/Lepton fields, environment lines and controller notes. Hidden fields keep their stored values. Successful Steam imports refresh Home and Dependencies as well as Games.
+- **Dependencies** — read-only inventory of Steam tools, runtimes and redistributables found in local app manifests, including Steamworks Common Redistributables. These apps are not games, are excluded from Home/Games even if an older import saved one as a game record, and cannot be launched or given desktop entries here. **Refresh dependencies** rescans local manifests; **Dependency details** shows the app ID, type, status and install path without changing Steam.
 - **Launchers** — inventory of launcher apps/storefront clients, not individual games. **Refresh launchers**, **Launch launcher**, **Launcher details** and **Import games from launcher** are explicit about their scope; the Games tab also offers the same importer. Native GOG Galaxy, Epic, EA App and Ubisoft Connect entries are marked **Metadata only** and cannot be launched here.
 - **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters that apply only to this tab. **Runner details** replaces the generic **Details** label; **Check available** is a read-only upstream version check.
 - **Prefixes** — the **Prefixes** sub-tab states that actions use the selected prefix. **Configure** covers Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment with tooltips, and **Repair (wineboot -u)** names its side effect. **Verb browser**, **Enter verbs**, **Run EXE** and **Create prefix shortcut** have descriptive labels; **Templates**, **Health** (read-only diagnostics), **Programs**, **Drives** and **Backup** sub-tabs each explain which selection they use.
@@ -285,6 +286,8 @@ Steam import records native Linux executables and Windows executables. For Windo
 
 Imported Steam games are **always launched through Steam** by app ID. The runner, prefix and target shown in EloWineTool are reference metadata describing what Steam will use.
 
+Steam tools, runtimes and redistributables — including Steamworks Common Redistributables — are dependencies, not games. They are excluded from Home and Games, including records saved by older imports, and listed read-only under **Dependencies** in the GUI or `ewt steam-dependencies` in the CLI.
+
 ```sh
 ewt games import-steam
 ewt games launch <steam-game-id> --dry-run
@@ -323,7 +326,7 @@ ewt --json launchers list
 ewt launchers config --launcher lutris
 ```
 
-Bottles/Heroic/itch imports map to the underlying runner. Lutris games are handed back to Lutris with `lutris:rungameid/<id>` or `lutris:rungame/<slug>`. No duplicate EloWineTool prefix is created for those games. The **Config** tab can inspect a Lutris game's Wine/Proton version, prefix, environment and DXVK/VKD3D/FSync/ESync settings, and edit them with a preview, backup and confirmation. Games still launch through Lutris with whatever configuration is present at launch time.
+Bottles/Heroic/itch imports map to the underlying runner. Lutris games are handed back to Lutris with `lutris:rungameid/<id>` or `lutris:rungame/<slug>`. No duplicate EloWineTool prefix is created for those games. Service games that have no local executable are still imported when Lutris provides a game ID, and games sharing one storefront launcher executable stay separate when their Lutris IDs differ. The **Config** tab can inspect a Lutris game's Wine/Proton version, prefix, environment and DXVK/VKD3D/FSync/ESync settings, and edit them with a preview, backup and confirmation. Games still launch through Lutris with whatever configuration is present at launch time.
 
 Native GOG Galaxy, Epic Games Launcher, EA App and Ubisoft Connect installs are detected as **Metadata only** entries. They are inventory sources, not runners: EloWineTool never launches them, never imports games from them directly, and leaves game management to the storefront itself. Lutris-owned copies keep their existing Lutris handoff entry instead of appearing twice.
 
@@ -611,6 +614,7 @@ src/elowinetool/
   prefix_fields.py                 prefix settings fields
   steam_config.py                  backed-up Steam Launch Options edits
   steam_compat.py                  backed-up Steam Proton mapping edits
+  steam_dependencies.py            read-only Steam tool/runtime inventory
   winetricks.py                    verb browser and saved verb sets
   fix_catalog.py                   curated fix definitions
   fixes.py                         recipe refresh/application

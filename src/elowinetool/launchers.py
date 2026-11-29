@@ -296,7 +296,9 @@ def _lutris_records() -> list[dict[str, Any]]:
             wine_config = config.get("wine") if isinstance(config.get("wine"), dict) else {}
             configs.append({
                 "file": config_file,
-                "name": str(game_config.get("name") or config_file.stem),
+                "name": str(
+                    config.get("name") or game_config.get("name") or config_file.stem
+                ),
                 "slug": str(config.get("game_slug") or config_file.stem),
                 "config_slug": str(config.get("slug") or config_file.stem),
                 "exe": game_config.get("exe"),
@@ -350,6 +352,14 @@ def _lutris_records() -> list[dict[str, Any]]:
     return [dict(record) for record in records]
 
 
+def _config_stem(value: Any) -> str:
+    """Normalize a Lutris configpath, which is usually a bare file stem."""
+    name = Path(str(value or "")).name
+    if name.lower().endswith((".yml", ".yaml")):
+        name = name.rsplit(".", 1)[0]
+    return slugify(name)
+
+
 def _match_lutris_config(
     record: dict[str, Any],
     configs: list[dict[str, Any]],
@@ -357,7 +367,7 @@ def _match_lutris_config(
 ) -> dict[str, Any] | None:
     name_key = slugify(str(record.get("name") or ""))
     db_slug = slugify(str(record.get("slug") or ""))
-    configpath = record.get("configpath")
+    configpath = _config_stem(record.get("configpath"))
     best: dict[str, Any] | None = None
     best_score = 0
     for config in configs:
@@ -365,14 +375,14 @@ def _match_lutris_config(
             continue
         stem = slugify(config["file"].stem)
         score = 0
-        if name_key and len(name_key) > 3 and (
+        if configpath and configpath == stem:
+            score = 120
+        elif name_key and len(name_key) > 3 and (
             stem == name_key
             or stem.startswith(f"{name_key}-")
             or name_key.startswith(f"{stem}-")
         ):
             score = 100
-        elif configpath and str(configpath) == str(config["file"]):
-            score = 95
         elif db_slug and slugify(config["slug"]) == db_slug:
             score = 50
         elif db_slug and slugify(config["config_slug"]) == db_slug:
@@ -440,6 +450,7 @@ def import_launchers(
     detected app is mapped to its underlying Wine/Proton/native/emulator runner.
     """
     emit = log or (lambda message: None)
+    clear_launcher_caches()
     wanted = [name.lower() for name in (launchers or LAUNCHERS)]
     importers = {
         "bottles": _import_bottles,
@@ -519,7 +530,7 @@ def _lutris_wine_runner(runners: list[Any]) -> str | None:
 
 
 def _handoff_runner(
-    runners: list[Any], runner_slug: str, wine_config: dict[str, Any], target: Path
+    runners: list[Any], runner_slug: str, wine_config: dict[str, Any], target: Path | None
 ) -> str | None:
     """Runner metadata for games handed back to Lutris.
 
@@ -534,7 +545,10 @@ def _handoff_runner(
             _choose_runner(runners, hints=(f"{LUTRIS_RUNNER_TYPES[runner_slug]}-system",))
             or _native_runner(runners)
         )
-    if runner_slug == "wine" or target.suffix.lower() == ".exe":
+    if (
+        runner_slug == "wine"
+        or (target is not None and target.suffix.lower() == ".exe")
+    ):
         return (
             _lutris_wine_runner(runners)
             or _windows_runner(runners, wine_config.get("version", ""))
@@ -592,11 +606,36 @@ def _prefix_id(store: Store, name: str, path: Path | None, runner_id: str | None
     return store.add_prefix(prefix)
 
 
-def _duplicate(store: Store, source: str, path: Path | None, appid: str | None) -> bool:
+def _game_source_ref(game: dict[str, Any]) -> str | None:
+    stored = game.get("source_ref")
+    if stored:
+        return str(stored)
+    command = game.get("launch_command")
+    if isinstance(command, (list, tuple)) and len(command) >= 2:
+        uri = str(command[1])
+        if uri.startswith("lutris:"):
+            return uri
+    return None
+
+
+def _duplicate(
+    store: Store,
+    source: str,
+    path: Path | None,
+    appid: str | None,
+    source_ref: str | None = None,
+) -> bool:
     target = str(path.resolve()) if path else None
     for game in store.games().values():
         if game.get("source") != source:
             continue
+        if source_ref:
+            existing_ref = _game_source_ref(game)
+            if existing_ref:
+                if existing_ref == source_ref:
+                    return True
+                # Other Lutris handoff games can share one launcher executable.
+                continue
         if appid and str(game.get("steam_appid") or "") == appid:
             return True
         if target and any(str(game.get(key) or "") == target for key in ("exe", "rom", "apk")):
@@ -618,8 +657,9 @@ def _add_game(
     prefix_id: str | None = None,
     notes: str = "",
     launch_command: list[str] | None = None,
+    source_ref: str | None = None,
 ) -> str | None:
-    if not runner_id or _duplicate(store, source, exe or rom, appid):
+    if not runner_id or _duplicate(store, source, exe or rom, appid, source_ref):
         return None
     game = make_game(
         name,
@@ -633,6 +673,7 @@ def _add_game(
         source=source,
         notes=notes or f"Imported from {source}",
         launch_command=launch_command,
+        source_ref=source_ref,
     )
     return store.add_game(game)
 
@@ -818,25 +859,32 @@ def _import_lutris(store: Store, runners: list[Any]) -> int:
         if not name or _match_lutris_client(name, slug):
             continue
         target = _resolve_lutris_target(record)
-        if not target:
+        has_lutris_id = bool(record.get("id"))
+        if not target and not (lutris_bin and has_lutris_id):
             continue
         args = str(record.get("args") or "")
         prefix_raw = record.get("prefix") or record.get("directory")
-        workdir = expand(str(prefix_raw)) if prefix_raw else target.parent
+        workdir = expand(str(prefix_raw)) if prefix_raw else (
+            target.parent if target else None
+        )
         runner_slug = str(record.get("runner") or "").lower()
         wine_config = record.get("wine") or {}
 
         # Games with a Lutris database ID are handed back to Lutris. This keeps
         # its Proton/Wine prefix, UMU environment and launcher protocol handling
-        # intact; EloWineTool only stores the metadata and launch URI.
+        # intact; EloWineTool only stores the metadata and launch URI. Service
+        # games may not expose a local executable at all, so the URI is enough.
         appid: str | None = None
         launch_command: list[str] | None = None
+        source_ref: str | None = None
         if lutris_bin:
             uri = (
-                f"lutris:rungameid/{record['id']}" if record.get("id")
+                f"lutris:rungameid/{record['id']}" if has_lutris_id
                 else f"lutris:rungame/{slug}"
             )
-            launch_command = [lutris_bin, uri]
+            if has_lutris_id or slug:
+                launch_command = [lutris_bin, uri]
+                source_ref = uri
             runner_id = _handoff_runner(runners, runner_slug, wine_config, target)
             prefix_path = None
             is_rom = False
@@ -845,6 +893,8 @@ def _import_lutris(store: Store, runners: list[Any]) -> int:
                 "to preserve its Wine/Proton configuration"
             )
         else:
+            if not target:
+                continue
             if runner_slug == "steam":
                 appid = str(record.get("service_id") or "")
                 runner_id = _choose_runner(runners, types=("steam",))
@@ -863,7 +913,7 @@ def _import_lutris(store: Store, runners: list[Any]) -> int:
             rom=target if is_rom else None,
             exe=None if is_rom else target,
             appid=appid, args=args, workdir=workdir,
-            notes=notes, launch_command=launch_command,
+            notes=notes, launch_command=launch_command, source_ref=source_ref,
         )
         if game_id and prefix_path:
             _link_prefix(store, game_id, name, prefix_path, runner_id)
