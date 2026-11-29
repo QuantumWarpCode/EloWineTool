@@ -12,6 +12,7 @@ from .catalog import filter_runners
 from .cli import Context
 from .config_bridge import apply_changes, preview_changes
 from .desktop_entries import (
+    WRITE_ACTIONS,
     apply_plan as apply_desktop_entry_plan,
     build_plan as build_desktop_entry_plan,
     describe_plan as describe_desktop_entry_plan,
@@ -151,13 +152,14 @@ HELP: dict[str, str] = {
     "launcher_import": "Import individual games from detected launchers into the Games tab.",
     "minecraft_import": "Detect installed Java and Bedrock Minecraft editions.",
     "desktop_entry": (
-        "Create a local .desktop file that launches the selected game through "
-        "EloWineTool. Existing EloWineTool or source-launcher entries are skipped, "
-        "and the write is previewed before it happens."
+        "Create or refresh a local .desktop file that launches the selected game "
+        "through EloWineTool with an absolute command. Source-launcher entries are "
+        "skipped; stale EloWineTool entries are backed up before being refreshed."
     ),
     "desktop_entries_all": (
-        "Create missing desktop entries for all installed games. Games that already "
-        "have an entry from Steam, Lutris, Heroic, itch.io, Bottles, Minecraft or "
+        "Create missing desktop entries for all installed games and refresh "
+        "EloWineTool entries that use a bare ewt command. Games that already have "
+        "an entry from Steam, Lutris, Heroic, itch.io, Bottles, Minecraft or "
         "Waydroid are skipped so launch menus do not get duplicates."
     ),
     "runner": "Choose the installed runner used by this library record.",
@@ -1300,8 +1302,8 @@ class App:
         try:
             plan = build_desktop_entry_plan(games, self.ctx.paths)
             preview = describe_desktop_entry_plan(plan)
-            if not any(item.action == "create" for item in plan):
-                self.log("No desktop entries need to be created")
+            if not any(item.action in WRITE_ACTIONS for item in plan):
+                self.log("No desktop entries need to be created or refreshed")
                 return
             if not self.confirm_changes(preview):
                 return

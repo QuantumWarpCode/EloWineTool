@@ -2550,9 +2550,14 @@ class TestRobustness(unittest.TestCase):
             root = Path(tmp)
             paths = Paths(root / "config", root / "data")
             paths.desktop_dir.mkdir(parents=True, exist_ok=True)
-            entry = create_desktop_entry({"id": "demo", "name": "Demo"}, paths)
+            with patch(
+                "elowinetool.cli.desktop_launcher_command",
+                return_value=("/opt/ewt/bin/ewt",),
+            ):
+                entry = create_desktop_entry({"id": "demo", "name": "Demo"}, paths)
             text = entry.read_text(encoding="utf-8")
-            self.assertIn("Exec=ewt games launch demo", text)
+            self.assertIn("Exec=/opt/ewt/bin/ewt games launch demo", text)
+            self.assertIn("TryExec=/opt/ewt/bin/ewt", text)
             self.assertIn("Name=Demo", text)
 
 
@@ -2568,7 +2573,10 @@ class TestDesktopEntries(unittest.TestCase):
                 make_game("Demo", source="manual"),
                 make_game("Owned Only", source="steam-owned", installed=False),
             ]
-            plan = build_plan(games, paths, desktop_files=[])
+            plan = build_plan(
+                games, paths, desktop_files=[],
+                launcher=("/opt/ewt/bin/ewt",),
+            )
             preview = describe_plan(plan, dry_run=True)
             self.assertIn("dry run", preview)
             self.assertIn("CREATE Demo", preview)
@@ -2577,7 +2585,9 @@ class TestDesktopEntries(unittest.TestCase):
 
             created = apply_plan(plan)
             self.assertEqual([path.name for path in created], ["ewt-demo.desktop"])
-            self.assertIn("Exec=ewt games launch demo", created[0].read_text(encoding="utf-8"))
+            text = created[0].read_text(encoding="utf-8")
+            self.assertIn("Exec=/opt/ewt/bin/ewt games launch demo", text)
+            self.assertIn("TryExec=/opt/ewt/bin/ewt", text)
             self.assertFalse((paths.desktop_dir / "ewt-owned-only.desktop").exists())
 
     def test_steam_desktop_entry_is_detected_by_app_id(self):
@@ -2672,11 +2682,70 @@ class TestDesktopEntries(unittest.TestCase):
             paths = Paths(root / "config", root / "data")
             paths.ensure()
             existing = paths.desktop_dir / "ewt-demo.desktop"
-            existing.write_text("[Desktop Entry]\nName=Old\n", encoding="utf-8")
-            plan = build_plan([make_game("Demo")], paths, desktop_files=[])
+            original = "[Desktop Entry]\nName=Demo\nExec=/opt/ewt/bin/ewt games launch demo\n"
+            existing.write_text(original, encoding="utf-8")
+            plan = build_plan(
+                [make_game("Demo")], paths, desktop_files=[],
+                launcher=("/opt/ewt/bin/ewt",),
+            )
             self.assertEqual(plan[0].action, "skip-ewt")
             self.assertEqual(apply_plan(plan), [])
-            self.assertEqual(existing.read_text(encoding="utf-8"), "[Desktop Entry]\nName=Old\n")
+            self.assertEqual(existing.read_text(encoding="utf-8"), original)
+
+    def test_stale_elo_entry_is_backed_up_and_refreshed(self):
+        from elowinetool.desktop_entries import (
+            apply_plan, build_plan, describe_plan, load_desktop_files,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = Paths(root / "config", root / "data")
+            paths.ensure()
+            existing = paths.desktop_dir / "ewt-demo.desktop"
+            original = "[Desktop Entry]\nName=Demo\nExec=ewt games launch demo\n"
+            existing.write_text(original, encoding="utf-8")
+            plan = build_plan(
+                [make_game("Demo")], paths,
+                desktop_files=load_desktop_files([paths.desktop_dir]),
+                launcher=("/opt/ewt/bin/ewt",),
+            )
+            self.assertEqual(plan[0].action, "update")
+            self.assertIn("UPDATE Demo", describe_plan(plan, dry_run=True))
+            self.assertIn("backup:", describe_plan(plan, dry_run=True))
+
+            written = apply_plan(plan)
+            self.assertEqual(written, [existing])
+            refreshed = existing.read_text(encoding="utf-8")
+            self.assertIn("Exec=/opt/ewt/bin/ewt games launch demo", refreshed)
+            self.assertIn("TryExec=/opt/ewt/bin/ewt", refreshed)
+            backups = list(paths.desktop_dir.glob("ewt-demo.desktop.ewt-*.bak"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), original)
+
+    def test_launcher_command_prefers_installed_entry(self):
+        from elowinetool.desktop_entries import launcher_command, load_desktop_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "elowinetool.desktop").write_text(
+                "[Desktop Entry]\nName=EloWineTool\nExec=/opt/ewt/bin/ewt gui\n"
+                "TryExec=ewt\n",
+                encoding="utf-8",
+            )
+            with patch(
+                "elowinetool.desktop_entries.shutil.which",
+                return_value="/usr/bin/ewt",
+            ):
+                self.assertEqual(
+                    launcher_command(load_desktop_files([directory])),
+                    ("/opt/ewt/bin/ewt",),
+                )
+
+    def test_launcher_command_falls_back_to_an_absolute_path(self):
+        from elowinetool.desktop_entries import launcher_command
+
+        with patch("elowinetool.desktop_entries.shutil.which", return_value="/usr/bin/ewt"):
+            self.assertEqual(launcher_command([]), ("/usr/bin/ewt",))
 
     def test_desktop_all_parser_flags(self):
         args = build_parser().parse_args(["games", "desktop", "--all", "--dry-run"])

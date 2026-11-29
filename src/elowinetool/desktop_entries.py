@@ -5,12 +5,14 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
+import sys
 import unicodedata
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from .config_bridge import backup_file
 from .games import is_game_installed
 from .utils import atomic_write_text, expand
 
@@ -33,6 +35,8 @@ class DesktopEntryItem:
     reason: str
     target: Path
     existing_entry: Path | None = None
+    launcher: tuple[str, ...] = ("ewt",)
+    backup: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,6 +47,8 @@ class DesktopEntryItem:
             "reason": self.reason,
             "target": str(self.target),
             "existing_entry": str(self.existing_entry) if self.existing_entry else None,
+            "launcher": " ".join(self.launcher),
+            "backup": str(self.backup) if self.backup else None,
         }
 
 
@@ -63,6 +69,7 @@ SOURCE_TOKENS = {
     "bottles": ("bottles",),
     "minecraft": ("minecraft", "prismlauncher", "polymc", "multimc", "mcpelauncher"),
 }
+WRITE_ACTIONS = {"create", "update"}
 
 
 def desktop_directories(
@@ -107,19 +114,58 @@ def load_desktop_files(directories: Iterable[Path]) -> list[DesktopFile]:
     return files
 
 
+def launcher_command(desktop_files: Sequence[DesktopFile] = ()) -> tuple[str, ...]:
+    """Return an absolute command prefix that works from a desktop session.
+
+    Desktop launchers do not inherit the shell's PATH, so ``Exec=ewt ...`` can
+    fail even when ``ewt`` works in a terminal. The installed EloWineTool entry
+    already carries the absolute pipx path; fall back to PATH and the current
+    executable when that entry is unavailable.
+    """
+    for desktop in desktop_files:
+        if desktop.path.name != "elowinetool.desktop":
+            continue
+        for value in (desktop.exec_line, desktop.try_exec):
+            if not value:
+                continue
+            try:
+                tokens = [
+                    token for token in shlex.split(value, comments=False, posix=True)
+                    if not token.startswith("%")
+                ]
+            except ValueError:
+                continue
+            if not tokens or not Path(tokens[0]).is_absolute():
+                continue
+            if len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "elowinetool":
+                return (tokens[0], "-m", "elowinetool")
+            if Path(tokens[0]).name in {"ewt", "elo-wine-tool", "ewt-gui"}:
+                return (tokens[0],)
+    found = shutil.which("ewt")
+    if found:
+        return (str(Path(found).resolve()),)
+    argv0 = str(sys.argv[0] or "")
+    if argv0 and Path(argv0).is_absolute():
+        return (str(Path(argv0).resolve()),)
+    return (str(Path(sys.executable).resolve()), "-m", "elowinetool")
+
+
 def build_plan(
     games: Iterable[dict[str, Any]],
     paths: Any,
     desktop_files: Sequence[DesktopFile] | None = None,
+    launcher: Sequence[str] | None = None,
 ) -> list[DesktopEntryItem]:
-    """Decide which games need a new EloWineTool desktop entry.
+    """Decide which games need a new or refreshed EloWineTool desktop entry.
 
-    Existing entries from EloWineTool or from the launcher that installed the
-    game are skipped. No files are touched here.
+    Existing source-launcher entries are always skipped. EloWineTool entries
+    that still use a bare ``ewt`` command are backed up and refreshed so their
+    icons work without a shell PATH. Nothing is touched here.
     """
     files = list(desktop_files) if desktop_files is not None else load_desktop_files(
         desktop_directories(paths.desktop_dir)
     )
+    prefix = tuple(launcher) if launcher is not None else launcher_command(files)
     plan: list[DesktopEntryItem] = []
     for game in sorted(games, key=lambda item: str(item.get("name") or item.get("id") or "")):
         game_id = str(game.get("id") or "")
@@ -130,30 +176,41 @@ def build_plan(
         if not is_game_installed(game):
             plan.append(DesktopEntryItem(
                 game_id, name, source, "skip-installed",
-                "game is not installed locally", target,
+                "game is not installed locally", target, launcher=prefix,
             ))
             continue
 
         own = _own_entry(game_id, files)
         if own or target.exists():
-            plan.append(DesktopEntryItem(
-                game_id, name, source, "skip-ewt",
-                "EloWineTool desktop entry already exists",
-                target, own.path if own else target,
-            ))
+            if (
+                own
+                and own.path.resolve() == target.resolve()
+                and not _entry_matches_launcher(own, prefix, game_id)
+            ):
+                plan.append(DesktopEntryItem(
+                    game_id, name, source, "update",
+                    "EloWineTool entry uses a launcher command that is not available from the desktop",
+                    target, own.path, prefix,
+                ))
+            else:
+                plan.append(DesktopEntryItem(
+                    game_id, name, source, "skip-ewt",
+                    "EloWineTool desktop entry already exists",
+                    target, own.path if own else target, prefix,
+                ))
             continue
 
         source_entry = _source_entry(game, files)
         if source_entry:
             existing, reason = source_entry
             plan.append(DesktopEntryItem(
-                game_id, name, source, "skip-source", reason, target, existing.path,
+                game_id, name, source, "skip-source", reason, target, existing.path, prefix,
             ))
             continue
 
         plan.append(DesktopEntryItem(
             game_id, name, source, "create",
-            f"no existing entry found for {source}", target,
+            f"no existing entry found for {source}", target, launcher=prefix,
         ))
     return plan
 
@@ -163,63 +220,91 @@ def describe_plan(plan: Sequence[DesktopEntryItem], dry_run: bool = False) -> st
     heading = "Desktop entry plan (dry run; no files will be written)" if dry_run else "Desktop entry plan"
     lines = [
         heading,
-        "Existing EloWineTool or source-launcher entries are skipped; no entry is overwritten.",
+        "Source-launcher entries are never overwritten. Stale EloWineTool entries are backed up first.",
     ]
     for item in plan:
-        verb = "CREATE" if item.action == "create" else "SKIP"
+        if item.action == "create":
+            verb = "CREATE"
+        elif item.action == "update":
+            verb = "UPDATE"
+        else:
+            verb = "SKIP"
         lines.append(
             f"{verb} {item.game_name} [{item.game_id}] ({item.source}): {item.reason}"
         )
-        if item.action == "create":
+        if item.action in WRITE_ACTIONS:
             lines.append(f"  write: {item.target}")
+            if item.action == "update":
+                lines.append(f"  backup: {_backup_name(item.target)}")
         elif item.existing_entry:
             lines.append(f"  existing: {item.existing_entry}")
-    counts = Counter(item.action for item in plan)
-    lines.append(
-        f"Summary: {counts['create']} to create, {len(plan) - counts['create']} skipped."
-    )
+    writes = sum(item.action in WRITE_ACTIONS for item in plan)
+    lines.append(f"Summary: {writes} to write, {len(plan) - writes} skipped.")
     return "\n".join(lines)
 
 
 def apply_plan(plan: Sequence[DesktopEntryItem]) -> list[Path]:
-    """Write only the entries that the reviewed plan marked for creation."""
-    created: list[Path] = []
+    """Write only reviewed entries; back up existing files before replacing them."""
+    written: list[Path] = []
     for item in plan:
-        if item.action != "create":
+        if item.action not in WRITE_ACTIONS:
             continue
-        if item.target.exists():
-            item.action = "skip-file"
-            item.reason = "target file appeared before the write"
-            item.existing_entry = item.target
-            continue
-        atomic_write_text(item.target, render_entry(item.game_id, item.game_name))
+        if item.action == "create":
+            if item.target.exists():
+                item.action = "skip-file"
+                item.reason = "target file appeared before the write"
+                item.existing_entry = item.target
+                continue
+        elif not item.target.exists():
+            item.action = "create"
+            item.reason = "target file disappeared before the refresh"
+            item.backup = None
+        else:
+            item.backup = backup_file(item.target)
+        atomic_write_text(
+            item.target,
+            render_entry(item.game_id, item.game_name, item.launcher),
+        )
         item.target.chmod(0o644)
-        created.append(item.target)
-    return created
+        written.append(item.target)
+    return written
 
 
-def render_entry(game_id: str, name: str) -> str:
+def render_entry(
+    game_id: str,
+    name: str,
+    launcher: Sequence[str] = ("ewt",),
+) -> str:
     """Build a minimal freedesktop.org entry for a library game."""
     clean_name = str(name).replace("\n", " ").replace("\r", " ")
     clean_name = _escape(clean_name)
-    command = shlex.join(["ewt", "games", "launch", str(game_id)])
-    return "\n".join([
+    command = shlex.join([*launcher, "games", "launch", str(game_id)])
+    lines = [
         "[Desktop Entry]",
         "Type=Application",
         f"Name={clean_name}",
         f"Exec={_escape(command)}",
+    ]
+    if launcher and Path(launcher[0]).is_absolute():
+        lines.append(f"TryExec={_escape(launcher[0])}")
+    lines.extend([
         "Comment=Launched by EloWineTool",
         "Categories=Game;",
         "Terminal=false",
         "",
     ])
+    return "\n".join(lines)
 
 
-def write_entry(game: dict[str, Any], directory: Path) -> Path:
+def write_entry(
+    game: dict[str, Any],
+    directory: Path,
+    launcher: Sequence[str] = ("ewt",),
+) -> Path:
     """Low-level writer used by the single-game compatibility helper."""
     game_id = str(game["id"])
     target = directory / f"ewt-{game_id}.desktop"
-    atomic_write_text(target, render_entry(game_id, str(game["name"])))
+    atomic_write_text(target, render_entry(game_id, str(game["name"]), launcher))
     target.chmod(0o644)
     return target
 
@@ -256,13 +341,22 @@ def _parse_desktop_file(path: Path) -> DesktopFile | None:
 
 
 def _own_entry(game_id: str, files: Sequence[DesktopFile]) -> DesktopFile | None:
-    command = shlex.join(["ewt", "games", "launch", game_id])
+    tail = shlex.join(["games", "launch", game_id])
     for desktop in files:
         if desktop.path.name == f"ewt-{game_id}.desktop":
             return desktop
-        if command in desktop.exec_line:
+        if tail in desktop.exec_line:
             return desktop
     return None
+
+
+def _entry_matches_launcher(
+    desktop: DesktopFile,
+    launcher: Sequence[str],
+    game_id: str,
+) -> bool:
+    expected = shlex.join([*launcher, "games", "launch", game_id])
+    return desktop.exec_line.strip() == expected
 
 
 def _source_entry(
@@ -337,6 +431,11 @@ def _lutris_id(command: str) -> str | None:
 def _lutris_slug(command: str) -> str | None:
     match = re.search(r"rungame/([^\s\"']+)", command)
     return match.group(1) if match else None
+
+
+def _backup_name(path: Path) -> Path:
+    """Show the backup naming pattern without predicting the apply-time stamp."""
+    return path.with_name(f"{path.name}.ewt-<timestamp>.bak")
 
 
 def _normalize(value: Any) -> str:

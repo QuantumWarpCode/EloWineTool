@@ -32,9 +32,11 @@ from .config_profiles import (
 )
 from .dependency_suggestions import describe_suggestions, suggest
 from .desktop_entries import (
+    WRITE_ACTIONS,
     apply_plan as apply_desktop_entry_plan,
     build_plan as build_desktop_entry_plan,
     describe_plan as describe_desktop_entry_plan,
+    launcher_command as desktop_launcher_command,
     write_entry as write_desktop_entry,
 )
 from .drive_manager import (
@@ -793,17 +795,23 @@ def cmd_games(args: argparse.Namespace, ctx: Context) -> None:
             "preview": preview,
             "entries": [item.to_dict() for item in plan],
         }, preview)
-        if args.dry_run or not any(item.action == "create" for item in plan):
+        if args.dry_run or not any(item.action in WRITE_ACTIONS for item in plan):
             return
         if not confirm_changes(args, preview):
             return
-        created = apply_desktop_entry_plan(plan)
-        skipped = len(plan) - len(created)
+        written = apply_desktop_entry_plan(plan)
+        created = [str(item.target) for item in plan if item.action == "create"]
+        updated = [str(item.target) for item in plan if item.action == "update"]
+        skipped = [item.to_dict() for item in plan if item.action not in WRITE_ACTIONS]
         ctx.emit({
-            "created": [str(path) for path in created],
-            "skipped": [item.to_dict() for item in plan if item.action != "create"],
+            "created": created,
+            "updated": updated,
+            "written": [str(path) for path in written],
+            "backups": [str(item.backup) for item in plan if item.backup],
+            "skipped": skipped,
             "preview": preview,
-        }, f"Created {len(created)} desktop entr{'y' if len(created) == 1 else 'ies'}; skipped {skipped}")
+        }, f"Wrote {len(written)} desktop entries "
+           f"({len(created)} new, {len(updated)} refreshed); skipped {len(skipped)}")
     elif action == "steam-launch-options":
         game = _game_by_id(ctx, args.id)
         appid = str(game.get("steam_appid") or "")
@@ -1217,7 +1225,7 @@ def create_desktop_entry(game: dict[str, Any], paths: Paths) -> Path:
     """Low-level single-game writer; higher-level flows use the safety plan."""
     if not is_game_installed(game):
         raise EWTError("Cannot create a desktop entry for a game that is not installed")
-    return write_desktop_entry(game, paths.desktop_dir)
+    return write_desktop_entry(game, paths.desktop_dir, desktop_launcher_command())
 
 
 # -- config / doctor -----------------------------------------------------
@@ -1455,7 +1463,7 @@ def build_parser() -> argparse.ArgumentParser:
     g_launch = games_sub.add_parser("launch")
     g_launch.add_argument("id"); g_launch.add_argument("--runner"); g_launch.add_argument("--prefix"); g_launch.add_argument("--no-wait", action="store_true"); g_launch.add_argument("--dry-run", action="store_true")
     g_desktop = games_sub.add_parser(
-        "desktop", help="create missing desktop entries for one game or --all",
+        "desktop", help="create or refresh desktop entries for one game or --all",
     )
     g_desktop.add_argument("id", nargs="?", help="game ID (omit with --all)")
     g_desktop.add_argument("--all", action="store_true", help="process the whole library")
