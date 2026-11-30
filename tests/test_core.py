@@ -5125,10 +5125,18 @@ class TestReleasePackaging(unittest.TestCase):
             self.assertNotIn("Exec=ewt gui", entry)
 
     def test_docs_have_no_private_paths_or_placeholder_remote(self):
-        text = (self.ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertNotIn(str(Path.home()), text)
-        self.assertNotIn("/mnt" + os.sep + "win-c", text)
-        self.assertNotIn("github.com/<", text)
+        for relative in ("README.md", "DEVELOPMENT.md", "AGENTS.md"):
+            text = (self.ROOT / relative).read_text(encoding="utf-8")
+            self.assertNotIn(str(Path.home()), text, relative)
+            self.assertNotRegex(
+                text, r"(?<![\w/])/(?:home|Users)/[A-Za-z0-9._-]+/", msg=relative,
+            )
+            self.assertNotRegex(
+                text, r"/mnt/[A-Za-z0-9._-]+/[Ff]ixes", msg=relative,
+            )
+            self.assertNotIn("github.com/<", text, relative)
+            for marker in ("ghp_", "github_pat_", "AIza", "AKIA", "-----BEGIN"):
+                self.assertNotIn(marker, text, relative)
 
 
 class TestUpdater(unittest.TestCase):
