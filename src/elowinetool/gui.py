@@ -340,6 +340,24 @@ HELP: dict[str, str] = {
         "Restart the app when it finishes."
     ),
     "doctor": "Read-only setup report matching `ewt doctor`; it changes nothing.",
+    "sidebar": (
+        "Sidebar navigation replaces the old tab strip. Library holds the game views, "
+        "Sources holds launchers and dependencies, and Tools holds configuration, fixes "
+        "and settings."
+    ),
+    "search": "Filter the current game list by name, runner or source. Read-only.",
+    "gear_menu": (
+        "Deeper menu for less common actions: imports, known configs, doctor, fix tools "
+        "and presentation options. Actions keep their normal preview and confirmation steps."
+    ),
+    "game_tile": (
+        "The whole cover-and-title box is clickable. Double-click launches; right-click "
+        "opens a menu with Launch, Edit configuration and related game actions."
+    ),
+    "game_bar": (
+        "Details for the selected game. Right-click the title for the same game menu "
+        "used by cover tiles."
+    ),
     "steam_options": (
         "Edit or sync Steam Launch Options for library games. Steam must be fully "
         "exited because it can overwrite changes when it closes."
@@ -415,20 +433,30 @@ class App:
 
         gi.require_version("Gtk", "3.0")
         gi.require_version("GdkPixbuf", "2.0")
-        from gi.repository import GdkPixbuf, GLib, Gtk
+        from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
         self.Gtk = Gtk
+        self.Gdk = Gdk
         self.GLib = GLib
         self.GdkPixbuf = GdkPixbuf
+        self.Pango = Pango
         self.ctx = Context()
-        self.window = Gtk.Window(title=f"EloWineTool {__version__}")
+        self.window = Gtk.ApplicationWindow(title=f"EloWineTool {__version__}")
         self.window.set_default_size(
             int(self.ctx.settings.get("ui.window_width", 1120)),
             int(self.ctx.settings.get("ui.window_height", 720)),
         )
         self.window.connect("destroy", lambda *_: Gtk.main_quit())
 
-        self.notebook = Gtk.Notebook()
+        # A Lutris-like shell: header bar, grouped sidebar, one central stack
+        # and a revealable detail bar at the bottom. The old nine tab labels
+        # are gone; the sidebar is the only primary navigation.
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.sidebar_rows: dict[str, Any] = {}
+        self.sidebar_ids: dict[Any, str] = {}
+        self.selected_game_id: str | None = None
+
         self.log_view = Gtk.TextView()
         self.log_view.set_editable(False)
         self.log_view.set_wrap_mode(Gtk.WrapMode.WORD)
@@ -437,11 +465,31 @@ class App:
         log_scrolled.add(self.log_view)
         log_scrolled.set_min_content_height(110)
 
-        paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
-        paned.pack1(self.notebook, True, False)
-        paned.pack2(log_scrolled, False, False)
-        paned.set_position(520)
-        self.window.add(paned)
+        self._build_header_bar()
+        sidebar = self._build_sidebar()
+        game_bar = self._build_game_bar()
+
+        main_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.sidebar_revealer = Gtk.Revealer()
+        self.sidebar_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_RIGHT)
+        self.sidebar_revealer.set_reveal_child(True)
+        self.sidebar_revealer.add(sidebar)
+        main_box.pack_start(self.sidebar_revealer, False, False, 0)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        content.pack_start(self.stack, True, True, 0)
+        self.game_bar_revealer = Gtk.Revealer()
+        self.game_bar_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+        self.game_bar_revealer.set_reveal_child(False)
+        self.game_bar_revealer.add(game_bar)
+        content.pack_start(self.game_bar_revealer, False, False, 0)
+        main_box.pack_start(content, True, True, 0)
+
+        self.main_paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        self.main_paned.pack1(main_box, True, False)
+        self.main_paned.pack2(log_scrolled, False, False)
+        self.main_paned.set_position(520)
+        self.window.add(self.main_paned)
 
         self._build_home_tab()
         self._build_games_tab()
@@ -453,9 +501,9 @@ class App:
         self._build_fixes_tab()
         self._build_settings_tab()
 
-        self.log("Ready. Use the tabs to manage launchers, runners, prefixes, fixes and games.")
+        self.log("Ready. Use the sidebar to navigate; right-click a game cover for its menu.")
         self.refresh_all()
-        self.notebook.set_current_page(0)
+        self.select_page("home")
 
     # -- helpers -------------------------------------------------------
     def show_all(self) -> None:
@@ -668,25 +716,373 @@ class App:
         self.refresh_fixes()
         self.refresh_settings()
 
+    # -- Shell: header bar, sidebar, detail bar ------------------------
+    def _icon_image(self, name: str) -> Any:
+        return self.Gtk.Image.new_from_icon_name(name, self.Gtk.IconSize.MENU)
+
+    def _build_header_bar(self) -> None:
+        Gtk = self.Gtk
+        header = Gtk.HeaderBar(show_close_button=True)
+        header.set_title(f"EloWineTool {__version__}")
+        header.set_subtitle("Local-first Wine / Proton game launcher")
+
+        add_button = Gtk.MenuButton(tooltip_text="Add or import games")
+        add_button.add(self._icon_image("list-add-symbolic"))
+        add_menu = Gtk.Menu()
+        for label, callback, tooltip in (
+            ("Add game manually", self.on_add_game, "Add a game record manually"),
+            ("Import installed Steam games", self.on_import_steam, HELP["steam_import"]),
+            ("Import owned Steam games...", self.on_import_steam_owned, HELP["steam_owned_import"]),
+            ("Scan folder...", self.on_scan_folder, HELP["scan_folder"]),
+            ("Import ROMs...", self.on_import_roms, HELP["rom_import"]),
+            ("Import APKs...", self.on_import_apks, HELP["apk_import"]),
+            ("Import launcher games", self.on_import_launchers, HELP["launcher_import"]),
+            ("Import Minecraft", self.on_import_minecraft, HELP["minecraft_import"]),
+        ):
+            item = Gtk.MenuItem(label=label)
+            item.set_tooltip_text(tooltip)
+            item.connect("activate", callback)
+            add_menu.append(item)
+        add_menu.show_all()
+        add_button.set_popup(add_menu)
+        header.pack_start(add_button)
+
+        search_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        search_box.get_style_context().add_class("linked")
+        self.search_entry = Gtk.SearchEntry(placeholder_text="Search games", width_chars=28)
+        self.search_entry.set_tooltip_text(HELP["search"])
+        self.search_entry.connect("search-changed", self.on_search_changed)
+        search_box.pack_start(self.search_entry, True, True, 0)
+        filter_button = Gtk.MenuButton(tooltip_text="View filters")
+        filter_button.add(self._icon_image("edit-find-symbolic"))
+        filter_menu = Gtk.Menu()
+        self.header_installed_item = Gtk.CheckMenuItem(label="Show only installed")
+        self.header_installed_item.set_active(True)
+        self.header_installed_item.connect("toggled", self.on_header_installed_toggled)
+        filter_menu.append(self.header_installed_item)
+        filter_menu.show_all()
+        filter_button.set_popup(filter_menu)
+        search_box.pack_start(filter_button, False, False, 0)
+        header.set_custom_title(search_box)
+
+        self.view_toggle = Gtk.Button(tooltip_text="Switch between cover grid and game list")
+        self.view_toggle.add(self._icon_image("view-list-symbolic"))
+        self.view_toggle.connect("clicked", self.on_toggle_view)
+        header.pack_end(self.view_toggle)
+
+        gear = Gtk.MenuButton(tooltip_text=HELP["gear_menu"])
+        gear.add(self._icon_image("preferences-system-symbolic"))
+        gear.set_popover(self._build_gear_popover())
+        header.pack_end(gear)
+
+        self.header_bar = header
+        self.window.set_titlebar(header)
+
+    def _build_gear_popover(self) -> Any:
+        """Collect the less common actions into one Lutris-style menu."""
+        Gtk = self.Gtk
+        popover = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_border_width(8)
+        box.set_size_request(280, -1)
+        sections = (
+            ("Presentation", (
+                ("Toggle sidebar", self.on_toggle_sidebar, "Show or hide the navigation sidebar"),
+                ("Toggle log pane", self.on_toggle_log, "Show or hide the activity log"),
+                ("Switch grid / list", self.on_toggle_view, "Switch between cover grid and game list"),
+            )),
+            ("Library", (
+                ("Add game manually", self.on_add_game, "Add a game record manually"),
+                ("Import installed Steam games", self.on_import_steam, HELP["steam_import"]),
+                ("Import owned Steam games...", self.on_import_steam_owned, HELP["steam_owned_import"]),
+                ("Scan folder...", self.on_scan_folder, HELP["scan_folder"]),
+                ("Import ROMs...", self.on_import_roms, HELP["rom_import"]),
+                ("Import APKs...", self.on_import_apks, HELP["apk_import"]),
+                ("Import launcher games", self.on_import_launchers, HELP["launcher_import"]),
+                ("Import Minecraft", self.on_import_minecraft, HELP["minecraft_import"]),
+                ("Detect Minecraft", self.on_detect_minecraft, HELP["minecraft_detection"]),
+            )),
+            ("Known configs", (
+                ("Refresh known configs", self.on_refresh_known_configs, HELP["config_refresh"]),
+                ("Import known config file", self.on_import_known_config, HELP["known_config_import"]),
+                ("Apply selected known config", self.on_apply_known_config, "Preview and apply local launcher changes"),
+                ("Remove selected known config", self.on_remove_known_config, "Remove an imported record after confirmation"),
+            )),
+            ("Tools", (
+                ("Run doctor", self.on_doctor_report, HELP["doctor"]),
+                ("Applied fix history", self.on_fix_history, HELP["fix_history"]),
+                ("Open fixes folder", self.on_open_fixes_folder, "Open the configured fixes directory"),
+                ("Export portable config", self.on_export_config, "Export settings and library metadata"),
+                ("Import portable config", self.on_import_config, "Import a portable config after a preview"),
+                ("Check & install update", self.on_update_from_github, HELP["update"]),
+            )),
+            ("Help", (
+                ("Preferences", self.on_open_settings, "Open the Settings page"),
+                ("About EloWineTool", self.on_about, "Version and safety summary"),
+            )),
+        )
+        for title, actions in sections:
+            heading = Gtk.Label(label=title, xalign=0.0)
+            heading.set_markup(f"<b>{title}</b>")
+            box.pack_start(heading, False, False, 4)
+            for text, callback, tooltip in actions:
+                button = Gtk.ModelButton(text=text)
+                button.set_tooltip_text(tooltip)
+                button.connect("clicked", callback)
+                box.pack_start(button, False, False, 0)
+            box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
+        popover.add(box)
+        return popover
+
+    def _build_sidebar(self) -> Any:
+        Gtk = self.Gtk
+        listbox = Gtk.ListBox()
+        listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        listbox.connect("row-selected", self.on_sidebar_row_selected)
+        self.sidebar_list = listbox
+        groups = (
+            ("Library", (
+                ("home", "Home", "go-home-symbolic"),
+                ("games", "Games", "applications-games-symbolic"),
+            )),
+            ("Sources", (
+                ("dependencies", "Dependencies", "package-symbolic"),
+                ("launchers", "Launchers", "system-run-symbolic"),
+            )),
+            ("Systems", (
+                ("runners", "Runners", "emblem-system-symbolic"),
+                ("prefixes", "Prefixes", "folder-symbolic"),
+            )),
+            ("Tools", (
+                ("config", "Config", "preferences-other-symbolic"),
+                ("fixes", "Fixes", "tools-symbolic"),
+                ("settings", "Settings", "preferences-system-symbolic"),
+            )),
+        )
+        for group, pages in groups:
+            heading = Gtk.Label(label=group, xalign=0.0)
+            heading.set_markup(f"<b>{group}</b>")
+            heading_row = Gtk.ListBoxRow()
+            heading_row.set_selectable(False)
+            heading_row.add(heading)
+            listbox.add(heading_row)
+            for page_id, label, icon_name in pages:
+                row = Gtk.ListBoxRow()
+                row.set_tooltip_text(HELP["sidebar"])
+                box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                box.set_border_width(4)
+                box.pack_start(self._icon_image(icon_name), False, False, 0)
+                box.pack_start(Gtk.Label(label=label, xalign=0.0), True, True, 0)
+                row.add(box)
+                listbox.add(row)
+                self.sidebar_rows[page_id] = row
+                self.sidebar_ids[row] = page_id
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scrolled.add(listbox)
+        scrolled.set_size_request(190, -1)
+        scrolled.get_style_context().add_class("sidebar")
+        return scrolled
+
+    def _add_page(self, page_id: str, widget: Any) -> None:
+        self.stack.add_named(widget, page_id)
+
+    def select_page(self, page_id: str) -> None:
+        """Switch the central stack and keep the sidebar selection in sync."""
+        row = self.sidebar_rows.get(page_id)
+        if row is None:
+            return
+        self._selecting_page = True
+        try:
+            self.sidebar_list.select_row(row)
+        finally:
+            self._selecting_page = False
+        self.stack.set_visible_child_name(page_id)
+        self._update_view_toggle()
+
+    def on_sidebar_row_selected(self, _listbox: Any, row: Any) -> None:
+        if row is None or getattr(self, "_selecting_page", False):
+            return
+        page_id = self.sidebar_ids.get(row)
+        if page_id:
+            self.stack.set_visible_child_name(page_id)
+            self._update_view_toggle()
+
+    def _update_view_toggle(self) -> None:
+        button = getattr(self, "view_toggle", None)
+        if button is None:
+            return
+        icon = "view-grid-symbolic" if self.stack.get_visible_child_name() == "games" else "view-list-symbolic"
+        button.set_image(self._icon_image(icon))
+
+    def on_toggle_view(self, _widget: Any = None) -> None:
+        target = "games" if self.stack.get_visible_child_name() == "home" else "home"
+        self.select_page(target)
+
+    def on_toggle_sidebar(self, _widget: Any = None) -> None:
+        reveal = not self.sidebar_revealer.get_reveal_child()
+        self.sidebar_revealer.set_reveal_child(reveal)
+        self.log("Sidebar " + ("shown" if reveal else "hidden"))
+
+    def on_toggle_log(self, _widget: Any = None) -> None:
+        child = self.main_paned.get_child2()
+        visible = not child.get_visible()
+        child.set_visible(visible)
+        self.log("Log pane " + ("shown" if visible else "hidden"))
+
+    def on_open_settings(self, _widget: Any = None) -> None:
+        self.select_page("settings")
+
+    def on_about(self, _widget: Any = None) -> None:
+        self.show_info(
+            f"EloWineTool {__version__}\n\n"
+            "A local-first launcher for Wine, Proton and emulator games.\n"
+            "No telemetry or account storage. External config writes always preview, "
+            "back up and ask for confirmation."
+        )
+
+    def _search_text(self) -> str:
+        entry = getattr(self, "search_entry", None)
+        return entry.get_text().strip().lower() if entry is not None else ""
+
+    @staticmethod
+    def _game_matches_search(game: dict[str, Any], text: str) -> bool:
+        if not text:
+            return True
+        haystack = " ".join(
+            str(game.get(key) or "")
+            for key in ("name", "source", "kind", "runner_id", "notes")
+        )
+        return text in haystack.lower()
+
+    def on_search_changed(self, _entry: Any = None) -> None:
+        self.refresh_home()
+        self.refresh_games()
+
+    def on_header_installed_toggled(self, item: Any) -> None:
+        if getattr(self, "_syncing_installed_filter", False):
+            return
+        checkbox = getattr(self, "home_installed_filter", None)
+        if checkbox is not None:
+            checkbox.set_active(item.get_active())
+
+    def _build_game_bar(self) -> Any:
+        Gtk = self.Gtk
+        bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        bar.set_border_width(8)
+        title_event = Gtk.EventBox()
+        self.game_bar_title = Gtk.Label(label="", xalign=0.0)
+        self.game_bar_title.set_ellipsize(self.Pango.EllipsizeMode.END)
+        title_event.add(self.game_bar_title)
+        title_event.connect("button-press-event", self.on_game_bar_title_press)
+        bar.pack_start(title_event, False, False, 0)
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        actions.pack_start(
+            self.button("Launch", self.on_game_bar_launch, HELP["launch_selected"]),
+            False, False, 0,
+        )
+        actions.pack_start(
+            self.button("Edit configuration", self.on_game_bar_edit, HELP["edit_selected"]),
+            False, False, 0,
+        )
+        self.game_bar_meta = Gtk.Label(label="", xalign=0.0)
+        actions.pack_start(self.game_bar_meta, False, False, 0)
+        bar.pack_start(actions, False, False, 0)
+        return bar
+
+    def _update_game_bar(self, game_id: str | None) -> None:
+        self.selected_game_id = game_id or None
+        revealer = getattr(self, "game_bar_revealer", None)
+        if revealer is None:
+            return
+        game = self.ctx.store.get_game(self.selected_game_id) if self.selected_game_id else None
+        revealer.set_reveal_child(bool(game))
+        if not game:
+            return
+        escaped = self.GLib.markup_escape_text(str(game.get("name") or ""))
+        self.game_bar_title.set_markup(f"<span font_desc='16'><b>{escaped}</b></span>")
+        runner = next((r for r in self.ctx.runners if r.id == game.get("runner_id")), None)
+        source = str(game.get("source") or "local library")
+        label = f"{runner.type_label if runner else 'no runner'}  ·  {source}"
+        self.game_bar_meta.set_text(self.GLib.markup_escape_text(label))
+
+    @staticmethod
+    def _event_button(event: Any) -> int:
+        """Read a button number from either a plain int or a Gdk event struct."""
+        button = getattr(event, "button", None)
+        return int(getattr(button, "button", button) or 0)
+
+    def on_game_bar_title_press(self, _widget: Any, event: Any) -> bool:
+        if self._event_button(event) != 3 or not self.selected_game_id:
+            return False
+        self._game_context_menu(self.selected_game_id, event)
+        return True
+
+    def on_game_bar_launch(self, _widget: Any = None) -> None:
+        if self.selected_game_id:
+            self.launch_game_id(self.selected_game_id)
+
+    def on_game_bar_edit(self, _widget: Any = None) -> None:
+        if self.selected_game_id:
+            self.edit_game_id(self.selected_game_id)
+
+    def _game_context_menu(self, game_id: str, event: Any) -> None:
+        Gtk = self.Gtk
+        menu = Gtk.Menu()
+        for label, callback in (
+            ("Launch", lambda *_: self.launch_game_id(game_id)),
+            ("Edit configuration", lambda *_: self.edit_game_id(game_id)),
+            ("Open game folder", lambda *_: self._open_game_folder(game_id)),
+            ("Copy game ID", lambda *_: self._copy_game_id(game_id)),
+        ):
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", callback)
+            menu.append(item)
+        menu.show_all()
+        menu.popup(None, None, None, None, self._event_button(event), event.time)
+        self.game_context_menu = menu
+
+    def _open_game_folder(self, game_id: str) -> None:
+        game = self.ctx.store.get_game(game_id)
+        if not game:
+            return
+        target = next((game.get(key) for key in ("exe", "rom", "apk") if game.get(key)), None)
+        path = expand(Path(str(target))).parent if target else None
+        if not path or not path.is_dir():
+            self.show_error("No local game folder is recorded for this game")
+            return
+        if not shutil.which("xdg-open"):
+            self.show_info(f"Game folder: {path}")
+            return
+        subprocess.Popen(
+            ["xdg-open", str(path)], start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+        )
+        self.log(f"Opened game folder: {path}")
+
+    def _copy_game_id(self, game_id: str) -> None:
+        clipboard = self.Gtk.Clipboard.get(self.Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(game_id, -1)
+        clipboard.store()
+        self.log(f"Copied game ID {game_id}")
+
     # -- Home ----------------------------------------------------------
     def _build_home_tab(self) -> None:
         Gtk = self.Gtk
         GdkPixbuf = self.GdkPixbuf
-        # Store: stable game ID, name, cover pixbuf.
+        # Store: stable game ID, name, cover pixbuf. It remains the backing
+        # model so the read-only refresh checks keep one row shape.
         self.home_store = Gtk.ListStore(str, str, GdkPixbuf.Pixbuf.__gtype__)
-        view = Gtk.IconView(model=self.home_store)
-        view.set_pixbuf_column(2)
-        view.set_text_column(1)
-        view.set_item_width(COVER_SIZE[0] + 20)
-        view.set_spacing(10)
-        view.set_row_spacing(12)
-        view.set_margin(14)
-        view.set_selection_mode(Gtk.SelectionMode.SINGLE)
-        view.connect("item-activated", self.on_home_activate)
-        view.connect("button-press-event", self.on_home_button_press)
+        self.home_flow = Gtk.FlowBox()
+        self.home_flow.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.home_flow.set_min_children_per_line(2)
+        self.home_flow.set_max_children_per_line(8)
+        self.home_flow.set_row_spacing(12)
+        self.home_flow.set_column_spacing(10)
+        self.home_flow.set_homogeneous(True)
         scrolled = Gtk.ScrolledWindow()
-        scrolled.add(view)
-        self.home_view = view
+        scrolled.add(self.home_flow)
+        self.home_view = self.home_flow
 
         placeholder = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, *COVER_SIZE)
         placeholder.fill(0x303030FF)
@@ -704,20 +1100,33 @@ class App:
             False, False, 0,
         )
         box.pack_start(toolbar, False, False, 0)
-        box.pack_start(
-            self.hint(
-                "Double-click a cover to launch, or right-click it for Launch / Edit. "
-                "Use the toolbar for the currently selected cover."
-            ),
-            False, False, 0,
-        )
+        box.pack_start(self.hint(HELP["game_tile"]), False, False, 0)
         self.home_installed_filter = Gtk.CheckButton(label="Show only installed")
         self.home_installed_filter.set_active(True)
         self.home_installed_filter.set_tooltip_text(HELP["installed_filter"])
         self.home_installed_filter.connect("toggled", self.on_game_installed_filter_changed)
         box.pack_start(self.home_installed_filter, False, False, 0)
         box.pack_start(scrolled, True, True, 0)
-        self.notebook.append_page(box, Gtk.Label(label="Home"))
+        self._add_page("home", box)
+
+    def _make_game_tile(self, game_id: str, name: str, pixbuf: Any) -> Any:
+        """A whole cover-and-title box, like a Lutris game tile."""
+        Gtk = self.Gtk
+        tile = Gtk.EventBox()
+        tile.set_tooltip_text(HELP["game_tile"])
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        inner.set_border_width(6)
+        image = Gtk.Image.new_from_pixbuf(pixbuf)
+        image.set_size_request(*COVER_SIZE)
+        image.ewt_game_id = game_id
+        label = Gtk.Label(label=name, xalign=0.5)
+        label.set_ellipsize(self.Pango.EllipsizeMode.END)
+        label.set_max_width_chars(24)
+        inner.pack_start(image, False, False, 0)
+        inner.pack_start(label, False, False, 0)
+        tile.add(inner)
+        tile.connect("button-press-event", self.on_game_tile_button_press, game_id)
+        return tile
 
     def _cover_pixbuf(self, path: Path | None) -> Any | None:
         if not path:
@@ -731,20 +1140,34 @@ class App:
 
     def refresh_home(self) -> None:
         self.home_store.clear()
+        flow = getattr(self, "home_flow", None)
+        if flow is not None:
+            for child in list(flow.get_children()):
+                flow.remove(child)
         pending: list[dict[str, Any]] = []
         installed_only = self.home_installed_filter.get_active()
+        text = getattr(self, "_search_text", lambda: "")()
+        matches = getattr(self, "_game_matches_search", lambda game, value: True)
         for game in self.ctx.store.games().values():
             if not is_library_game(game):
                 continue
             if installed_only and not is_game_installed(game):
                 continue
+            if not matches(game, text):
+                continue
             path = cover_path(game, self.ctx.paths)
-            self.home_store.append([
-                game["id"], game["name"], self._cover_pixbuf(path) or self.home_placeholder,
-            ])
+            pixbuf = self._cover_pixbuf(path) or self.home_placeholder
+            self.home_store.append([game["id"], game["name"], pixbuf])
+            if flow is not None:
+                flow.add(self._make_game_tile(str(game["id"]), str(game["name"]), pixbuf))
             if not path and is_game_installed(game):
                 pending.append(game)
+        if flow is not None:
+            flow.show_all()
         if not pending:
+            check = getattr(self, "_check_selected_game", None)
+            if check:
+                check()
             return
 
         def task() -> dict[str, Path | None]:
@@ -759,47 +1182,62 @@ class App:
                     if row[0] == game_id:
                         row[2] = pixbuf
                         break
+                if flow is not None:
+                    for child in flow.get_children():
+                        outer = child.get_child()
+                        inner = outer.get_children()[0] if outer else None
+                        image = inner.get_children()[0] if inner else None
+                        if image is not None and getattr(image, "ewt_game_id", None) == game_id:
+                            image.set_from_pixbuf(pixbuf)
+                            break
+            self._check_selected_game()
 
         self.async_task(task, done)
 
-    def on_home_activate(self, _view: Any, path: Any) -> None:
-        row = self.home_store[path]
-        self.launch_game_id(str(row[0]))
+    def _check_selected_game(self) -> None:
+        selected = getattr(self, "selected_game_id", None)
+        if selected and hasattr(self.ctx.store, "get_game") and not self.ctx.store.get_game(selected):
+            self._update_game_bar(None)
 
-    def on_home_button_press(self, view: Any, event: Any) -> bool:
-        """Show a two-item Launch/Edit menu for the cover under the pointer."""
-        if event.button != 3:  # right mouse button only
-            return False
-        hit = view.get_path_at_pos(int(event.x), int(event.y))
-        if not hit:
-            return False
-        path = hit[0] if isinstance(hit, tuple) else hit
-        view.set_cursor(path, None, False)
-        game_id = str(self.home_store[path][0])
+    def _selected_home_game_id(self) -> str | None:
+        flow = getattr(self, "home_flow", None)
+        if flow is not None:
+            for child in flow.get_selected_children():
+                outer = child.get_child()
+                inner = outer.get_children()[0] if outer else None
+                image = inner.get_children()[0] if inner else None
+                if image is not None:
+                    game_id = getattr(image, "ewt_game_id", None)
+                    if game_id:
+                        return str(game_id)
+        return getattr(self, "selected_game_id", None)
 
-        Gtk = self.Gtk
-        menu = Gtk.Menu()
-        for label, callback in (
-            ("Launch", lambda *_: self.launch_game_id(game_id)),
-            ("Edit", lambda *_: self.edit_game_id(game_id)),
-        ):
-            item = Gtk.MenuItem(label=label)
-            item.connect("activate", callback)
-            menu.append(item)
-        menu.show_all()
-        menu.popup(None, None, None, None, event.button, event.time)
-        self.home_context_menu = menu
-        return True
+    def on_game_tile_button_press(self, tile: Any, event: Any, game_id: str) -> bool:
+        """Select a tile on click; right-click opens the game's own menu."""
+        flow = getattr(self, "home_flow", None)
+        if flow is not None:
+            child = tile.get_parent()
+            if child is not None:
+                flow.select_child(child)
+        self._update_game_bar(game_id)
+        button = self._event_button(event)
+        if button == 3:
+            self._game_context_menu(game_id, event)
+            return True
+        if button == 1 and event.type == self.Gdk.EventType._2BUTTON_PRESS:
+            self.launch_game_id(game_id)
+            return True
+        return False
 
     def on_launch_home(self, _widget: Any = None) -> None:
-        row = self.selected(self.home_view)
-        if row:
-            self.launch_game_id(str(row[0]))
+        game_id = self._selected_home_game_id()
+        if game_id:
+            self.launch_game_id(game_id)
 
     def on_edit_home(self, _widget: Any = None) -> None:
-        row = self.selected(self.home_view)
-        if row:
-            self.edit_game_id(str(row[0]))
+        game_id = self._selected_home_game_id()
+        if game_id:
+            self.edit_game_id(game_id)
 
     # -- Games ---------------------------------------------------------
     def _build_games_tab(self) -> None:
@@ -812,6 +1250,7 @@ class App:
         )
         games_view.get_column(0).set_visible(False)
         games_view.connect("row-activated", lambda *_: self.on_launch_game(None))
+        games_view.connect("button-press-event", self.on_games_button_press)
         scrolled = Gtk.ScrolledWindow()
         scrolled.add(games_view)
         self.games_view = games_view
@@ -871,27 +1310,35 @@ class App:
         box.pack_start(self.games_installed_filter, False, False, 0)
         box.pack_start(scrolled, True, True, 0)
         self.games_tab = box
-        self.notebook.append_page(box, Gtk.Label(label="Games"))
+        self._add_page("games", box)
 
     def refresh_games(self) -> None:
         self.games_store.clear()
         installed_only = self.games_installed_filter.get_active()
+        text = getattr(self, "_search_text", lambda: "")()
+        matches = getattr(self, "_game_matches_search", lambda game, value: True)
         for game in self.ctx.store.games().values():
             if not is_library_game(game):
                 continue
             if installed_only and not is_game_installed(game):
                 continue
+            if not matches(game, text):
+                continue
             runner = next((r for r in self.ctx.runners if r.id == game.get("runner_id")), None)
             self.games_store.append(game_row(game, runner))
 
     def on_game_installed_filter_changed(self, widget: Any = None) -> None:
-        """Keep Home and Games filters together when either checkbox changes."""
+        """Keep Home, Games and the header filter together."""
         if getattr(self, "_syncing_installed_filter", False):
             return
         active = bool(widget.get_active()) if widget is not None else True
         self._syncing_installed_filter = True
         try:
-            for checkbox in (self.home_installed_filter, self.games_installed_filter):
+            checkboxes = [self.home_installed_filter, self.games_installed_filter]
+            header_item = getattr(self, "header_installed_item", None)
+            if header_item is not None:
+                checkboxes.append(header_item)
+            for checkbox in checkboxes:
                 if checkbox.get_active() != active:
                     checkbox.set_active(active)
         finally:
@@ -900,10 +1347,8 @@ class App:
         self.refresh_games()
 
     def open_games_tab(self, _widget: Any = None) -> None:
-        """Jump to the Games tab, where all library imports now live."""
-        page = self.notebook.page_num(self.games_tab)
-        if page >= 0:
-            self.notebook.set_current_page(page)
+        """Jump to the Games page, where all library imports now live."""
+        self.select_page("games")
 
     # -- Dependencies ---------------------------------------------------
     def _build_dependencies_tab(self) -> None:
@@ -930,7 +1375,7 @@ class App:
         box.pack_start(toolbar, False, False, 0)
         box.pack_start(self.hint(HELP["steam_dependencies"]), False, False, 0)
         box.pack_start(scrolled, True, True, 0)
-        self.notebook.append_page(box, Gtk.Label(label="Dependencies"))
+        self._add_page("dependencies", box)
 
     def refresh_dependencies(self) -> None:
         def task() -> list[SteamDependency]:
@@ -1300,6 +1745,23 @@ class App:
         if row:
             self.launch_game_id(str(row[0]))
 
+    def on_games_button_press(self, view: Any, event: Any) -> bool:
+        """Right-click a list row for the same menu used by cover tiles."""
+        if self._event_button(event) != 3:
+            return False
+        hit = view.get_path_at_pos(int(event.x), int(event.y))
+        if not hit:
+            return False
+        path = hit[0] if isinstance(hit, tuple) else hit
+        view.set_cursor(path, None, False)
+        row = self.selected(view)
+        if not row:
+            return False
+        game_id = str(row[0])
+        self._update_game_bar(game_id)
+        self._game_context_menu(game_id, event)
+        return True
+
     def launch_game_id(self, game_id: str) -> None:
         game = self.ctx.store.get_game(game_id)
         if not game:
@@ -1598,7 +2060,7 @@ class App:
         box.pack_start(toolbar, False, False, 0)
         box.pack_start(self.hint(HELP["launcher_scope"]), False, False, 0)
         box.pack_start(scrolled, True, True, 0)
-        self.notebook.append_page(box, Gtk.Label(label="Launchers"))
+        self._add_page("launchers", box)
 
     def refresh_launchers(self) -> None:
         self.launchers = detect_launchers(self.ctx.tools)
@@ -1704,7 +2166,7 @@ class App:
             filters.pack_start(checkbox, False, False, 0)
         box.pack_start(filters, False, False, 0)
         box.pack_start(scrolled, True, True, 0)
-        self.notebook.append_page(box, Gtk.Label(label="Runners"))
+        self._add_page("runners", box)
 
     def refresh_runners(self) -> None:
         runners = filter_runners(
@@ -1832,7 +2294,7 @@ class App:
         )
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         outer.pack_start(self.prefix_tools, True, True, 0)
-        self.notebook.append_page(outer, Gtk.Label(label="Prefixes"))
+        self._add_page("prefixes", outer)
 
     def _build_prefix_templates_panel(self) -> Any:
         Gtk = self.Gtk
@@ -2958,7 +3420,7 @@ class App:
         )
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         outer.pack_start(self.config_tools, True, True, 0)
-        self.notebook.append_page(outer, Gtk.Label(label="Config"))
+        self._add_page("config", outer)
 
     def _build_config_profiles_panel(self) -> Any:
         Gtk = self.Gtk
@@ -3502,7 +3964,7 @@ class App:
             False, False, 0,
         )
         box.pack_start(scrolled, True, True, 0)
-        self.notebook.append_page(box, Gtk.Label(label="Fixes"))
+        self._add_page("fixes", box)
 
     def on_suggest_fixes(self, _widget: Any = None) -> None:
         game_id = None
@@ -3801,7 +4263,7 @@ class App:
         updates.pack_start(self.update_status, False, False, 0)
         box.pack_start(updates, False, False, 0)
 
-        self.notebook.append_page(box, Gtk.Label(label="Settings"))
+        self._add_page("settings", box)
 
     def on_export_config(self, _widget: Any = None) -> None:
         target = self._ask_file("Export a portable config profile", save=True)

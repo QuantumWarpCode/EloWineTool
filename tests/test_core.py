@@ -1573,6 +1573,115 @@ class TestGuiParity(unittest.TestCase):
         self.assertIn("read-only", app.log.call_args.args[0])
 
 
+@unittest.skipIf(GuiApp is None, f"PyGObject unavailable: {GUI_IMPORT_ERROR}")
+class TestGuiShell(unittest.TestCase):
+    def test_sidebar_selects_stack_page(self):
+        stack = Mock()
+        app = SimpleNamespace(
+            sidebar_rows={"games": "row"}, sidebar_ids={"row": "games"},
+            sidebar_list=Mock(), stack=stack, view_toggle=Mock(), log=Mock(),
+            _update_view_toggle=Mock(),
+        )
+        GuiApp.select_page(app, "games")
+        app.sidebar_list.select_row.assert_called_once_with("row")
+        stack.set_visible_child_name.assert_called_once_with("games")
+        app._update_view_toggle.assert_called_once_with()
+
+    def test_sidebar_row_switch_is_guarded(self):
+        stack = Mock()
+        app = SimpleNamespace(
+            sidebar_ids={"row": "fixes"}, stack=stack, log=Mock(),
+            _update_view_toggle=Mock(),
+        )
+        GuiApp.on_sidebar_row_selected(app, None, None)
+        GuiApp.on_sidebar_row_selected(app, None, "row")
+        stack.set_visible_child_name.assert_called_once_with("fixes")
+        app._update_view_toggle.assert_called_once_with()
+
+    def test_view_toggle_switches_between_library_views(self):
+        stack = Mock()
+        stack.get_visible_child_name.return_value = "home"
+        app = SimpleNamespace(stack=stack, log=Mock(), select_page=Mock())
+        GuiApp.on_toggle_view(app)
+        app.select_page.assert_called_once_with("games")
+        app.select_page.reset_mock()
+        stack.get_visible_child_name.return_value = "games"
+        GuiApp.on_toggle_view(app)
+        app.select_page.assert_called_once_with("home")
+
+    def test_event_button_reads_struct_and_int(self):
+        self.assertEqual(GuiApp._event_button(SimpleNamespace(button=3)), 3)
+        self.assertEqual(
+            GuiApp._event_button(SimpleNamespace(button=SimpleNamespace(button=3))), 3,
+        )
+
+    def test_game_tile_right_click_uses_game_menu(self):
+        event = SimpleNamespace(button=3, time=0, type=object())
+        app = SimpleNamespace(
+            home_flow=None,
+            Gdk=SimpleNamespace(EventType=SimpleNamespace(_2BUTTON_PRESS=5)),
+            _event_button=lambda value: value.button,
+            _update_game_bar=Mock(), _game_context_menu=Mock(),
+        )
+        handled = GuiApp.on_game_tile_button_press(app, object(), event, "game-1")
+        self.assertTrue(handled)
+        app._update_game_bar.assert_called_once_with("game-1")
+        app._game_context_menu.assert_called_once_with("game-1", event)
+
+    def test_game_tile_double_click_launches(self):
+        event = SimpleNamespace(button=1, time=0, type=5)
+        app = SimpleNamespace(
+            home_flow=None,
+            Gdk=SimpleNamespace(EventType=SimpleNamespace(_2BUTTON_PRESS=5)),
+            _event_button=lambda value: value.button,
+            _update_game_bar=Mock(), _game_context_menu=Mock(),
+            launch_game_id=Mock(),
+        )
+        handled = GuiApp.on_game_tile_button_press(app, object(), event, "game-1")
+        self.assertTrue(handled)
+        app.launch_game_id.assert_called_once_with("game-1")
+        app._game_context_menu.assert_not_called()
+
+    def test_game_list_right_click_uses_same_menu(self):
+        event = SimpleNamespace(button=3, time=0, x=10, y=20)
+        view = Mock()
+        view.get_path_at_pos.return_value = ("path",)
+        app = SimpleNamespace(
+            selected=lambda _view: ["game-1"], _update_game_bar=Mock(),
+            _event_button=lambda value: value.button, _game_context_menu=Mock(),
+        )
+        handled = GuiApp.on_games_button_press(app, view, event)
+        self.assertTrue(handled)
+        app._game_context_menu.assert_called_once_with("game-1", event)
+
+    def test_search_filters_game_list(self):
+        games = {
+            "a": make_game("Alpha Game", runner_id="native-linux", steam_appid=None),
+            "b": make_game("Other", runner_id="native-linux", steam_appid=None),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            app = SimpleNamespace(
+                ctx=SimpleNamespace(
+                    store=SimpleNamespace(games=lambda: games), runners=[],
+                    paths=Paths(Path(tmp) / "config", Path(tmp) / "data"),
+                ),
+                games_store=Mock(),
+                games_installed_filter=Mock(get_active=lambda: False),
+                _search_text=lambda: "alpha",
+                _game_matches_search=GuiApp._game_matches_search,
+                async_task=lambda func, done=None: None,
+            )
+            GuiApp.refresh_games(app)
+        app.games_store.append.assert_called_once()
+        self.assertEqual(app.games_store.append.call_args.args[0][1], "Alpha Game")
+
+    def test_search_matches_runner_and_source(self):
+        game = {"name": "Game", "runner_id": "proton-ge", "source": "Steam"}
+        self.assertTrue(GuiApp._game_matches_search(game, "proton"))
+        self.assertTrue(GuiApp._game_matches_search(game, "steam"))
+        self.assertFalse(GuiApp._game_matches_search(game, "bottle"))
+
+
 class TestRunnerFlavors(unittest.TestCase):
     def test_wine_flavor_detection(self):
         discovery = Discovery(None, None)  # _wine_flavor is a pure helper

@@ -152,13 +152,13 @@ ewt gui
 
 Suggested order in the GUI:
 
-1. **Games → Import games → Import installed Steam games** for Steam games.
-2. **Games → Import games → Import launcher games** for Bottles/Heroic/itch/Lutris games.
-3. **Games → Import games → Import Minecraft** for Java/Bedrock installations.
-4. **Games → Import games → Import ROMs** and **Import APKs** for your collections.
-5. **Games → Add** or **Games → Import games → Scan folder** for standalone games.
+1. Use the header's **Add** menu → **Import installed Steam games** for Steam games.
+2. Use **Add → Import launcher games** for Bottles/Heroic/itch/Lutris games.
+3. Use **Add → Import Minecraft** for Java/Bedrock installations.
+4. Use **Add → Import ROMs** and **Import APKs** for your collections.
+5. Use **Games → Add** or **Add → Scan folder** for standalone games.
 
-All importers now live together in the **Games** tab. **Settings → Go to Games for imports** jumps there. Imports add metadata only; they never install or download games.
+All importers are grouped in the header **Add** menu and in **Games → Import games**. The sidebar's **Games** page also hosts them, and **Settings → Go to Games for imports** jumps there. Imports add metadata only; they never install or download games.
 
 Every importer is idempotent: running it again updates existing entries instead of duplicating them.
 
@@ -202,19 +202,19 @@ Writes through the config bridge — Steam Launch Options and compatibility mapp
 
 ## GUI
 
-`ewt gui` opens these tabs:
+`ewt gui` uses a Lutris-like shell: a header bar with **Add**, search and view controls, a grouped sidebar for primary navigation, a central page stack, and a bottom game detail bar. The gear menu in the top right groups less common actions such as known configs, doctor, fix history, portable config import/export and presentation toggles. The sidebar pages are:
 
-- **Home** — cover grid with **Launch selected** and **Edit selected** toolbar actions; double-click a cover to launch, or right-click it for the same two actions. **Show only installed** is checked by default, is shared with the Games tab, and has a tooltip explaining that it hides not-installed metadata records.
+- **Home** — a cover grid of clickable cover-and-title tiles. Double-click a tile to launch; right-click anywhere on the tile for **Launch**, **Edit configuration**, **Open game folder** and **Copy game ID**. Selecting a tile fills the bottom game bar, whose title has the same right-click menu. **Launch selected** and **Edit selected** remain available in the page toolbar. **Show only installed** is checked by default, is shared with the Games page and the header filter, and has a tooltip explaining that it hides not-installed metadata records.
 - **Games** — **Add**, **Edit selected**, **Launch selected**, **Create desktop entry** and **Remove selected** act on the selected game; **Create desktop entries** previews and creates missing entries for the whole library. Both actions skip entries already provided by the source launcher; stale EloWineTool entries are backed up and refreshed to use an absolute command. The **Import games** menu contains every importer, including **Import owned Steam games...**, which opens a browser-assisted Web API key prompt and previews changes before saving metadata. **Show only installed** mirrors the Home filter; the **Status** column marks not-installed entries. The edit dialog shows only settings relevant to the runner and handoff, with tooltips on Steam app IDs, launch commands, UMU IDs, wrappers, Waydroid/Lepton fields, environment lines and controller notes. Hidden fields keep their stored values. Successful Steam imports refresh Home and Dependencies as well as Games. **Detect Minecraft** is the read-only counterpart of `ewt minecraft list`; it never adds library records.
 - **Dependencies** — read-only inventory of Steam tools, runtimes and redistributables found in local app manifests, including Steamworks Common Redistributables. These apps are not games, are excluded from Home/Games even if an older import saved one as a game record, and cannot be launched or given desktop entries here. **Refresh dependencies** rescans local manifests; **Dependency details** shows the app ID, type, status and install path without changing Steam.
-- **Launchers** — inventory of launcher apps/storefront clients, not individual games. **Refresh launchers**, **Launch launcher**, **Launcher details** and **Import games from launcher** are explicit about their scope; the Games tab also offers the same importer. Native GOG Galaxy, Epic, EA App and Ubisoft Connect entries are marked **Metadata only** and cannot be launched here.
-- **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters that apply only to this tab. **Runner details** replaces the generic **Details** label; **Check available** is a read-only upstream version check.
+- **Launchers** — inventory of launcher apps/storefront clients, not individual games. **Refresh launchers**, **Launch launcher**, **Launcher details** and **Import games from launcher** are explicit about their scope; the Games page also offers the same importer. Native GOG Galaxy, Epic, EA App and Ubisoft Connect entries are marked **Metadata only** and cannot be launched here.
+- **Runners** — installed and catalog entries, with **Show only installed** and **Show only recommended** filters that apply only to this page. **Runner details** replaces the generic **Details** label; **Check available** is a read-only upstream version check.
 - **Prefixes** — the **Prefixes** sub-tab states that actions use the selected prefix. **Configure** covers Windows version/DLL overrides/renderer/audio/sync/DXVK/VKD3D/virtual desktop/environment with tooltips, and **Repair (wineboot -u)** names its side effect. **Verb browser**, **Enter verbs**, **Run EXE** and **Create prefix shortcut** have descriptive labels; **Templates**, **Health** (read-only diagnostics), **Programs**, **Drives** and **Backup** sub-tabs each explain which selection they use.
 - **Config** — **Lutris** explains preview/backup behavior and uses **Refresh config views**, **Lutris details** and **Edit Lutris config**. **Launcher config** and **Installer metadata** are read-only, and the installer action is **Inspect installer file**. **Known configs** imports path-free `elowinetool-known-config` files, shows local matches, and applies them through the same preview/backup/confirm bridge as the CLI; importing is inert. **Profiles** explains that **Apply to selected game** and **Apply to selected prefix** use the current selections on those tabs, while **Apply globally** changes defaults.
 - **Fixes** — curated fix recipes and application history. **Apply fix** shows a dry-run preview and asks for confirmation, **Review & enable** clearly enables a recipe, and **Suggest fixes for selection** is advisory only. **Applied history** shows the read-only application log from `ewt fixes applied`, and **Open fixes folder** opens the configured fixes directory in the file manager.
 - **Settings** — global paths and preferences with field tooltips, **Go to Games for imports**, **Edit/Sync Steam Launch Options**, portable config **Export/Import**, **Run doctor** and **Check & install update**. The doctor button is read-only; the update button explains that it downloads and reinstalls code after confirmation.
 
-Steam must be fully exited before editing or syncing Launch Options; otherwise Steam can overwrite them when it closes. Lutris config edits and Steam writes show a diff and create a timestamped backup before they touch the original file. Complex controls across the GUI use hover tooltips and short hints so their side effects and selection scope are visible without leaving the tab.
+Steam must be fully exited before editing or syncing Launch Options; otherwise Steam can overwrite them when it closes. Lutris config edits and Steam writes show a diff and create a timestamped backup before they touch the original file. Complex controls across the GUI use hover tooltips and short hints so their side effects and selection scope are visible without leaving the page. The header search filters the Home cover grid and Games list by name, runner and source; the view button switches between those two library views.
 
 ### Roadmap slots
 
@@ -318,7 +318,7 @@ ewt games steam-launch-options <id> 'gamescope --display-index 0 -f -- %command%
 
 ## Launchers
 
-The **Launchers** tab is an inventory plus read-only config views; launcher apps are never imported as games, and individual games such as Need for Speed Unbound are not listed there. Use **Games → Import games → Import launcher games** (or `ewt games import-launchers lutris`) to put them in **Games**. Detection covers Steam, Lutris, Bottles, Heroic, itch.io, the Minecraft Launcher and BedrockOnLinux, plus storefront clients installed through Lutris such as EA App, Battle.net, Epic Games Store, GOG Galaxy, Ubisoft Connect, Origin, Rockstar Games Launcher and Riot Client.
+The **Launchers** page is an inventory plus read-only config views; launcher apps are never imported as games, and individual games such as Need for Speed Unbound are not listed there. Use **Add → Import launcher games** or **Games → Import games → Import launcher games** (or `ewt games import-launchers lutris`) to put them in **Games**. Detection covers Steam, Lutris, Bottles, Heroic, itch.io, the Minecraft Launcher and BedrockOnLinux, plus storefront clients installed through Lutris such as EA App, Battle.net, Epic Games Store, GOG Galaxy, Ubisoft Connect, Origin, Rockstar Games Launcher and Riot Client.
 
 ```sh
 ewt launchers list
@@ -328,7 +328,7 @@ ewt launchers launch lutris --dry-run
 ewt launchers launch lutris
 ```
 
-Bottles/Heroic/itch imports map to the underlying runner. Lutris games are handed back to Lutris with `lutris:rungameid/<id>` or `lutris:rungame/<slug>`. No duplicate EloWineTool prefix is created for those games. Service games that have no local executable are still imported when Lutris provides a game ID, and games sharing one storefront launcher executable stay separate when their Lutris IDs differ. The **Config** tab can inspect a Lutris game's Wine/Proton version, prefix, environment and DXVK/VKD3D/FSync/ESync settings, and edit them with a preview, backup and confirmation. Games still launch through Lutris with whatever configuration is present at launch time.
+Bottles/Heroic/itch imports map to the underlying runner. Lutris games are handed back to Lutris with `lutris:rungameid/<id>` or `lutris:rungame/<slug>`. No duplicate EloWineTool prefix is created for those games. Service games that have no local executable are still imported when Lutris provides a game ID, and games sharing one storefront launcher executable stay separate when their Lutris IDs differ. The **Config** page can inspect a Lutris game's Wine/Proton version, prefix, environment and DXVK/VKD3D/FSync/ESync settings, and edit them with a preview, backup and confirmation. Games still launch through Lutris with whatever configuration is present at launch time.
 
 Native GOG Galaxy, Epic Games Launcher, EA App and Ubisoft Connect installs are detected as **Metadata only** entries. They are inventory sources, not runners: EloWineTool never launches them, never imports games from them directly, and leaves game management to the storefront itself. Lutris-owned copies keep their existing Lutris handoff entry instead of appearing twice. `ewt launchers launch <id>` mirrors the GUI's **Launch launcher** action, refuses metadata-only entries, and supports `--dry-run` to preview the launch command without starting it.
 
